@@ -70,7 +70,8 @@ static id<MTLTexture> create_apple_mask(id<MTLDevice> device) {
     BOOL _failed;
     CVPixelBufferRef _latest;
 }
-- (instancetype)initWithSource:(NSString *)source appleTribute:(bool)appleTribute error:(NSError **)error;
+- (instancetype)initWithSource:(NSString *)source kernelName:(NSString *)kernelName
+                   appleTribute:(bool)appleTribute error:(NSError **)error;
 - (CVPixelBufferRef)copyFrameWithWidth:(size_t)width
                                height:(size_t)height
                            parameters:(const VisualParameters *)parameters
@@ -79,14 +80,15 @@ static id<MTLTexture> create_apple_mask(id<MTLDevice> device) {
 
 @implementation EspectroMetalSurface
 
-- (instancetype)initWithSource:(NSString *)source appleTribute:(bool)appleTribute error:(NSError **)error {
+- (instancetype)initWithSource:(NSString *)source kernelName:(NSString *)kernelName
+                   appleTribute:(bool)appleTribute error:(NSError **)error {
     self = [super init];
     if (!self) return nil;
 
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     _queue = [device newCommandQueue];
     id<MTLLibrary> library = [device newLibraryWithSource:source options:nil error:error];
-    id<MTLFunction> function = [library newFunctionWithName:(appleTribute ? @"apple_tribute" : @"tunnel")];
+    id<MTLFunction> function = [library newFunctionWithName:kernelName];
     if (!_queue || !function) return nil;
     _pipeline = [device newComputePipelineStateWithFunction:function error:error];
     if (!_pipeline || CVMetalTextureCacheCreate(NULL, NULL, device, NULL, &_cache) != kCVReturnSuccess) {
@@ -204,11 +206,12 @@ static id<MTLTexture> create_apple_mask(id<MTLDevice> device) {
 }
 @end
 
-void *espectro_metal_create(const char *source, size_t length, bool apple_tribute) {
+void *espectro_metal_create(const char *source, size_t length, const char *kernel_name, bool apple_tribute) {
     @autoreleasepool {
         NSString *shader = [[NSString alloc] initWithBytes:source length:length encoding:NSUTF8StringEncoding];
+        NSString *kernelName = [NSString stringWithUTF8String:kernel_name];
         NSError *error = nil;
-        EspectroMetalSurface *surface = [[EspectroMetalSurface alloc] initWithSource:shader
+        EspectroMetalSurface *surface = [[EspectroMetalSurface alloc] initWithSource:shader kernelName:kernelName
                                                                     appleTribute:apple_tribute error:&error];
         if (!surface && error) NSLog(@"Espectro Metal: %@", error);
         return (__bridge_retained void *)surface;

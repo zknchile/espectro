@@ -18,11 +18,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-actions!(espectro, [Quit, ShowBars, ShowTunnel, ShowTribute]);
+actions!(
+    espectro,
+    [Quit, ShowBars, ShowTunnel, ShowTribute, ShowLake]
+);
 
 const GREEN: u32 = 0x83ff9f;
 const UPDATE_PERIOD: Duration = Duration::from_millis(16);
 const SIGNAL_THRESHOLD: f32 = 0.0001;
+const AUDIO_BUFFER_GRACE: Duration = Duration::from_millis(65);
 
 #[derive(Clone)]
 enum Status {
@@ -52,6 +56,7 @@ struct Frame {
     levels: [f32; BAR_COUNT],
     peaks: [f32; BAR_COUNT],
     rhythm: Rhythm,
+    audio_active: bool,
 }
 
 impl Frame {
@@ -61,6 +66,7 @@ impl Frame {
             levels: [0.0; BAR_COUNT],
             peaks: [0.0; BAR_COUNT],
             rhythm: Rhythm::default(),
+            audio_active: false,
         }
     }
 }
@@ -99,6 +105,9 @@ fn analyze(commands: mpsc::Receiver<()>, published: Arc<Mutex<Frame>>) {
                 };
                 let treble = target[22..].iter().sum::<f32>() / (BAR_COUNT - 22) as f32;
                 frame.rhythm = detector.update(chunk, treble, elapsed);
+                // Capture buffers can arrive less often than the visual refreshes.
+                frame.audio_active = last_signal
+                    .is_some_and(|signal| now.duration_since(signal) < AUDIO_BUFFER_GRACE);
                 frame.status = if last_signal
                     .is_some_and(|signal| now.duration_since(signal) < Duration::from_millis(350))
                 {
@@ -145,6 +154,7 @@ enum Mode {
     Bars,
     Tunnel,
     AppleTribute,
+    Lake,
 }
 
 struct Visualizer {
@@ -154,6 +164,7 @@ struct Visualizer {
     mode: Mode,
     tunnel: Option<Rc<RefCell<MetalScene>>>,
     tribute: Option<Rc<RefCell<MetalScene>>>,
+    lake: Option<Rc<RefCell<MetalScene>>>,
 }
 
 impl Visualizer {
@@ -171,6 +182,7 @@ impl Visualizer {
             mode: Mode::Bars,
             tunnel: None,
             tribute: None,
+            lake: None,
         }
     }
 
@@ -179,6 +191,7 @@ impl Visualizer {
             Mode::Bars => None,
             Mode::Tunnel => Some((&mut self.tunnel, Scene::Tunnel)),
             Mode::AppleTribute => Some((&mut self.tribute, Scene::AppleTribute)),
+            Mode::Lake => Some((&mut self.lake, Scene::Lake)),
         };
         if let Some((renderer, scene)) = scene
             && renderer
@@ -280,16 +293,19 @@ impl Render for Visualizer {
                 )
                 .size_full(),
             ),
-            Mode::Tunnel | Mode::AppleTribute => {
-                let (renderer, background) = if self.mode == Mode::Tunnel {
-                    (self.tunnel.clone(), 0x080916)
-                } else {
-                    (self.tribute.clone(), 0x000000)
+            mode => {
+                let (renderer, background) = match mode {
+                    Mode::Tunnel => (&self.tunnel, 0x080916),
+                    Mode::AppleTribute => (&self.tribute, 0x000000),
+                    Mode::Lake => (&self.lake, 0x080b17),
+                    Mode::Bars => unreachable!(),
                 };
                 let content = content.bg(rgb(background));
-                match renderer {
+                match renderer.clone() {
                     Some(renderer) if !renderer.borrow().failed() => {
-                        let parameters = renderer.borrow_mut().advance(frame.rhythm);
+                        let parameters = renderer
+                            .borrow_mut()
+                            .advance(frame.rhythm, frame.audio_active);
                         content.child(
                             canvas(
                                 |_, _, _| (),
@@ -320,6 +336,7 @@ impl Render for Visualizer {
             .on_action(
                 cx.listener(|this, _: &ShowTribute, _, cx| this.select(Mode::AppleTribute, cx)),
             )
+            .on_action(cx.listener(|this, _: &ShowLake, _, cx| this.select(Mode::Lake, cx)))
             .size_full()
             .flex()
             .flex_col()
@@ -364,6 +381,13 @@ impl Render for Visualizer {
                                 "Tributo",
                                 "Meta+3",
                                 Mode::AppleTribute,
+                                cx,
+                            ))
+                            .child(self.mode_button(
+                                "mode-lake",
+                                "Lago 3D",
+                                "Meta+4",
+                                Mode::Lake,
                                 cx,
                             )),
                     )
@@ -421,6 +445,7 @@ pub fn run() -> ExitCode {
             KeyBinding::new("cmd-1", ShowBars, None),
             KeyBinding::new("cmd-2", ShowTunnel, None),
             KeyBinding::new("cmd-3", ShowTribute, None),
+            KeyBinding::new("cmd-4", ShowLake, None),
         ]);
         cx.set_menus([
             Menu::new("Espectro").items([MenuItem::action("Salir de Espectro", Quit)]),
@@ -428,6 +453,7 @@ pub fn run() -> ExitCode {
                 MenuItem::action("Barras", ShowBars),
                 MenuItem::action("Túnel", ShowTunnel),
                 MenuItem::action("Tributo", ShowTribute),
+                MenuItem::action("Lago 3D", ShowLake),
             ]),
         ]);
         cx.on_window_closed(|cx, _| {
