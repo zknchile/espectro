@@ -1,13 +1,14 @@
 use crate::{
     audio::Capture,
+    brain::{self, Brain},
     metal_scene::{MetalScene, Scene},
     rhythm::{Rhythm, RhythmDetector},
     spectrum::{BAR_COUNT, Spectrum},
 };
 use gpui::{
-    App, Bounds, Context, Div, FocusHandle, IntoElement, KeyBinding, Menu, MenuItem, Pixels, Role,
-    Stateful, TitlebarOptions, Toggled, Window, WindowBounds, WindowOptions, actions, canvas, div,
-    fill, point, prelude::*, px, rgb, size,
+    App, Bounds, Context, CursorStyle, Div, FocusHandle, IntoElement, KeyBinding, Menu, MenuItem,
+    MouseButton, Pixels, Point, Role, Stateful, TitlebarOptions, Toggled, Window, WindowBounds,
+    WindowOptions, actions, canvas, div, fill, point, prelude::*, px, rgb, size,
 };
 use std::{
     cell::RefCell,
@@ -20,7 +21,7 @@ use std::{
 
 actions!(
     espectro,
-    [Quit, ShowBars, ShowTunnel, ShowTribute, ShowLake]
+    [Quit, ShowBars, ShowTunnel, ShowTribute, ShowLake, ShowBrain]
 );
 
 const GREEN: u32 = 0x83ff9f;
@@ -155,6 +156,7 @@ enum Mode {
     Tunnel,
     AppleTribute,
     Lake,
+    Brain,
 }
 
 struct Visualizer {
@@ -165,6 +167,8 @@ struct Visualizer {
     tunnel: Option<Rc<RefCell<MetalScene>>>,
     tribute: Option<Rc<RefCell<MetalScene>>>,
     lake: Option<Rc<RefCell<MetalScene>>>,
+    brain: Option<Rc<RefCell<Brain>>>,
+    brain_drag: Option<Point<Pixels>>,
 }
 
 impl Visualizer {
@@ -183,12 +187,14 @@ impl Visualizer {
             tunnel: None,
             tribute: None,
             lake: None,
+            brain: None,
+            brain_drag: None,
         }
     }
 
     fn select(&mut self, mode: Mode, cx: &mut Context<Self>) {
         let scene = match mode {
-            Mode::Bars => None,
+            Mode::Bars | Mode::Brain => None,
             Mode::Tunnel => Some((&mut self.tunnel, Scene::Tunnel)),
             Mode::AppleTribute => Some((&mut self.tribute, Scene::AppleTribute)),
             Mode::Lake => Some((&mut self.lake, Scene::Lake)),
@@ -200,6 +206,7 @@ impl Visualizer {
         {
             *renderer = MetalScene::new(scene).map(|renderer| Rc::new(RefCell::new(renderer)));
         }
+        self.brain_drag = None;
         self.mode = mode;
         cx.notify();
     }
@@ -224,6 +231,7 @@ impl Visualizer {
                 Toggled::False
             })
             .cursor_pointer()
+            .flex_shrink_0()
             .rounded_md()
             .px_3()
             .py_1()
@@ -293,12 +301,60 @@ impl Render for Visualizer {
                 )
                 .size_full(),
             ),
+            Mode::Brain => {
+                let renderer = self
+                    .brain
+                    .get_or_insert_with(|| Rc::new(RefCell::new(Brain::new())))
+                    .clone();
+                renderer.borrow_mut().advance(
+                    &frame.levels,
+                    frame.rhythm,
+                    frame.audio_active,
+                    self.brain_drag.is_some(),
+                );
+                content
+                    .bg(rgb(brain::BACKGROUND))
+                    .cursor(CursorStyle::OpenHand)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &gpui::MouseDownEvent, _, _| {
+                            this.brain_drag = Some(event.position);
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, _| {
+                        if event.pressed_button == Some(MouseButton::Left)
+                            && let Some(previous) = this.brain_drag.replace(event.position)
+                            && let Some(brain) = &this.brain
+                        {
+                            brain.borrow_mut().rotate(event.position - previous);
+                        }
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, _| {
+                            this.brain_drag = None;
+                        }),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, _| {
+                            this.brain_drag = None;
+                        }),
+                    )
+                    .child(
+                        canvas(
+                            |_, _, _| (),
+                            move |bounds, (), window, _| renderer.borrow().paint(bounds, window),
+                        )
+                        .size_full(),
+                    )
+            }
             mode => {
                 let (renderer, background) = match mode {
                     Mode::Tunnel => (&self.tunnel, 0x080916),
                     Mode::AppleTribute => (&self.tribute, 0x000000),
                     Mode::Lake => (&self.lake, 0x080b17),
-                    Mode::Bars => unreachable!(),
+                    Mode::Bars | Mode::Brain => unreachable!(),
                 };
                 let content = content.bg(rgb(background));
                 match renderer.clone() {
@@ -337,6 +393,7 @@ impl Render for Visualizer {
                 cx.listener(|this, _: &ShowTribute, _, cx| this.select(Mode::AppleTribute, cx)),
             )
             .on_action(cx.listener(|this, _: &ShowLake, _, cx| this.select(Mode::Lake, cx)))
+            .on_action(cx.listener(|this, _: &ShowBrain, _, cx| this.select(Mode::Brain, cx)))
             .size_full()
             .flex()
             .flex_col()
@@ -357,7 +414,7 @@ impl Render for Visualizer {
                     .child(
                         div()
                             .flex()
-                            .flex_shrink_0()
+                            .flex_wrap()
                             .gap_1()
                             .rounded_lg()
                             .bg(rgb(0x151f1c))
@@ -389,11 +446,18 @@ impl Render for Visualizer {
                                 "Meta+4",
                                 Mode::Lake,
                                 cx,
+                            ))
+                            .child(self.mode_button(
+                                "mode-brain",
+                                "Cerebro 3D",
+                                "Meta+5",
+                                Mode::Brain,
+                                cx,
                             )),
                     )
                     .child(
                         div()
-                            .min_w_0()
+                            .min_w(px(85.0))
                             .flex_1()
                             .text_sm()
                             .text_color(rgb(signal_color))
@@ -431,6 +495,28 @@ impl Render for Visualizer {
                         .child("16 kHz · Agudos"),
                 )
             })
+            .when(self.mode == Mode::Brain, |root| {
+                root.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .text_xs()
+                        .text_color(rgb(0xb9c5be))
+                        .child(
+                            div().flex().gap_3().children(
+                                ["Graves", "Medios", "Agudos"]
+                                    .into_iter()
+                                    .zip(brain::BAND_COLORS)
+                                    .map(|(label, color)| {
+                                        div().text_color(rgb(color)).child(label)
+                                    }),
+                            ),
+                        )
+                        .child("Arrastra para girar"),
+                )
+            })
     }
 }
 
@@ -446,6 +532,7 @@ pub fn run() -> ExitCode {
             KeyBinding::new("cmd-2", ShowTunnel, None),
             KeyBinding::new("cmd-3", ShowTribute, None),
             KeyBinding::new("cmd-4", ShowLake, None),
+            KeyBinding::new("cmd-5", ShowBrain, None),
         ]);
         cx.set_menus([
             Menu::new("Espectro").items([MenuItem::action("Salir de Espectro", Quit)]),
@@ -454,6 +541,7 @@ pub fn run() -> ExitCode {
                 MenuItem::action("Túnel", ShowTunnel),
                 MenuItem::action("Tributo", ShowTribute),
                 MenuItem::action("Lago 3D", ShowLake),
+                MenuItem::action("Cerebro 3D", ShowBrain),
             ]),
         ]);
         cx.on_window_closed(|cx, _| {
