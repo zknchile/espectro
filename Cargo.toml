@@ -1,0 +1,15 @@
+[package]
+name = "espectro"
+version = "0.1.0"
+edition = "2024"
+build = "build.rs"
+
+[features]
+default = ["visual"]
+visual = ["dep:gpui", "dep:gpui_platform", "dep:objc2-core-foundation", "dep:objc2-core-video"]
+
+[dependencies]
+gpui = { package = "gpui-unofficial", version = "=1.28.1", default-features = false, optional = true }
+gpui_platform = { package = "gpui-platform-gpui-unofficial", version = "=1.28.1", default-features = false, features = ["font-kit", "runtime_shaders"], optional = true }
+objc2-core-foundation = { version = "=0.3.2", default-features = false, optional = true }
+objc2-core-video = { version = "=0.3.2", default-features = false, features = ["CVPixelBuffer"], optional = true }

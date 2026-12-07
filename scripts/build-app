@@ -1,0 +1,29 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+export CARGO_TARGET_DIR="$PWD/target"
+export MACOSX_DEPLOYMENT_TARGET=14.2
+
+case "${1:-}" in
+    --probe)
+        cargo build --locked --no-default-features
+        bundle=target/Espectro-Diagnostico.app/Contents
+        ;;
+    "")
+        cargo build --locked
+        bundle=target/Espectro.app/Contents
+        ;;
+    *)
+        echo "Uso: $0 [--probe]" >&2
+        exit 2
+        ;;
+esac
+
+mkdir -p "$bundle/MacOS"
+cp native/Info.plist "$bundle/Info.plist"
+if [ "${1:-}" = "--probe" ]; then
+    /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier local.espectro.diagnostico" "$bundle/Info.plist"
+fi
+cp target/debug/espectro "$bundle/MacOS/espectro"
+codesign --force --sign - "$bundle/.."
+printf '%s\n' "$bundle/.."
