@@ -128,9 +128,9 @@ impl MetalScene {
         self.previous_frame = now;
         match self.scene {
             Scene::Tunnel => {
-                self.parameters.travel = (self.parameters.travel
-                    + elapsed * (0.30 + 1.8 * rhythm.bass + 6.0 * rhythm.pulse))
-                    .rem_euclid(120.0);
+                let speed = 0.30 + 1.8 * rhythm.bass + 18.0 * rhythm.pulse;
+                self.parameters.travel =
+                    (self.parameters.travel + elapsed * speed).rem_euclid(120.0);
                 self.parameters.time = (self.parameters.time + 0.45 * elapsed).rem_euclid(TAU);
             }
             Scene::AppleTribute => {

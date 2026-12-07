@@ -19,8 +19,9 @@ case "${1:-}" in
         ;;
 esac
 
-mkdir -p "$bundle/MacOS"
+mkdir -p "$bundle/MacOS" "$bundle/Resources"
 cp native/Info.plist "$bundle/Info.plist"
+cp native/Espectro.icns "$bundle/Resources/Espectro.icns"
 if [ "${1:-}" = "--probe" ]; then
     /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier local.espectro.diagnostico" "$bundle/Info.plist"
 fi

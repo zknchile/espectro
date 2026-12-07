@@ -32,17 +32,19 @@ float3 shade_tunnel(float2 position, float2 resolution, constant VisualParameter
     float twist = 0.46 * log(radius + 0.15) + 0.22 * sin(p.time);
     float azimuth = angle + twist;
     float warp = 1.0 + 0.09 * cos(5.0 * azimuth) + 0.07 * sin(3.0 * angle + log(radius + 0.15));
-    float aperture = 0.85 + 0.22 * p.bass + 0.13 * p.pulse;
+    float aperture = 0.85 + 0.43 * p.bass + 0.22 * p.pulse;
     float depth = (5.4 * aperture * warp) / (radius + 0.08);
     float axial = depth + p.travel;
 
     // The width in texture space increases as rings recede into the vanishing point.
     float ring_aa = clamp(depth / (radius + 0.08) / resolution.y, 0.013, 0.22);
-    float rib = grid_line(axial, 0.024 + 0.023 * p.pulse, ring_aa);
-    float rib_glow = grid_line(axial, 0.045, 0.19);
+    float rib = grid_line(axial, 0.024 + 0.050 * p.pulse, ring_aa);
+    float rib_glow = grid_line(axial, 0.045 + 0.075 * p.pulse, 0.19);
+    // Spaced bands make forward motion readable as the smaller rings pass quickly.
+    float band = grid_line(axial / 4.0, 0.025 + 0.030 * p.pulse, 0.085);
     float spine_coordinate = azimuth / tau * 14.0 - 0.11 * depth;
-    float spine = grid_line(spine_coordinate, 0.02, 0.05 + ring_aa * 0.3);
-    float spine_glow = grid_line(spine_coordinate, 0.025, 0.2);
+    float spine = grid_line(spine_coordinate, 0.02 + 0.06 * p.treble, 0.05 + ring_aa * 0.3);
+    float spine_glow = grid_line(spine_coordinate, 0.025 + 0.055 * p.treble, 0.2);
 
     float tide = 0.5 + 0.5 * cos(2.0 * azimuth - tau * axial / 12.0);
     float3 plum = float3(0.44, 0.14, 0.92);
@@ -55,15 +57,16 @@ float3 shade_tunnel(float2 position, float2 resolution, constant VisualParameter
 
     float3 color = float3(0.028, 0.022, 0.076);
     color += mix(blue, palette, 0.35) * (0.14 + 0.17 * p.bass) * panel * moving_light;
-    color += palette * (0.22 + 0.22 * p.pulse) * rib_glow * panel;
-    color += palette * (0.47 + 0.36 * p.pulse) * rib * (0.35 + 0.65 * panel);
-    color += blue * 0.23 * spine_glow;
-    color += palette * (0.16 + 0.24 * p.treble) * spine;
+    color += palette * (0.10 + 0.55 * p.pulse) * band;
+    color += palette * (0.22 + 0.42 * p.pulse) * rib_glow * panel;
+    color += palette * (0.47 + 0.48 * p.pulse) * rib * (0.35 + 0.65 * panel);
+    color += mix(blue, mint, p.treble) * (0.23 + 0.32 * p.treble) * spine_glow;
+    color += palette * (0.16 + 0.52 * p.treble) * spine;
     color += float3(0.82, 0.91, 1.0) * (0.15 + 0.54 * p.treble) * filament;
 
     float far_fade = smoothstep(0.075, 0.46, radius);
     float edge_fade = 1.0 - 0.42 * smoothstep(0.55, 1.9, length(screen * float2(0.76, 0.9)));
-    float halo = 0.07 * exp(-abs(radius - 0.30) * 7.0) * (0.8 + p.pulse);
+    float halo = (0.056 + 0.20 * p.pulse) * exp(-abs(radius - 0.30 - 0.10 * p.pulse) * 7.0);
     return clamp(color * far_fade * edge_fade + blue * halo, 0.0, 1.0);
 }
 
