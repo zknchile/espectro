@@ -6,9 +6,9 @@ Espectro is a macOS music visualizer built with Rust and GPUI. Play a song in th
 
 The 3D Lake mode, rendered in Metal with simulated audio levels.
 
-![Espectro demo showing the 32-band spectrum, the infinite tunnel, and fading ripples around the Apple logo](docs/demo.gif)
+![Espectro demo showing the 32-band spectrum, the infinite tunnel, fading ripples around the Apple logo, and waves across a 3D lake](docs/demo.gif)
 
-The demo uses a synthetic audio signal to show Bars, Tunnel, and Tribute.
+The demo uses a synthetic audio signal to show Bars, Tunnel, Tribute, and 3D Lake.
 
 ## Requirements
 
