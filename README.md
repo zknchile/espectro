@@ -1,10 +1,14 @@
 # Espectro
 
-Espectro is a macOS music visualizer built with Rust and GPUI. Play a song in the Music app and watch it drive a 32-band spectrum, an infinite tunnel, or a rippling tribute to Apple. Espectro captures the Music app's output through a private Core Audio tap and analyzes the samples in memory.
+Espectro is a macOS music visualizer built with Rust and GPUI. Play a song in the Music app and watch it drive a 32-band spectrum, an infinite tunnel, a rippling tribute to Apple, or a 3D lake backed by a misty forest at sunset. Espectro captures the Music app's output through a private Core Audio tap and analyzes the samples in memory.
+
+![3D Lake with concentric ripples reflecting the sunset in front of a misty pine forest](docs/lake-3d.png)
+
+Preview of the upcoming 3D Lake mode, rendered in Metal with simulated audio levels.
 
 ![Espectro demo showing the 32-band spectrum, the infinite tunnel, and fading ripples around the Apple logo](docs/demo.gif)
 
-The demo uses a synthetic audio signal to show all three modes.
+The demo uses a synthetic audio signal to show Bars, Tunnel, and Tribute.
 
 ## Requirements
 
@@ -32,6 +36,7 @@ Use the mode picker, the **Visualization** (`Visualización`) menu, or these sho
 | Bars (`Barras`) | `⌘1` | A spectrum with 32 logarithmically spaced frequency bands from 40 Hz to 16 kHz. |
 | Tunnel (`Túnel`) | `⌘2` | An infinite tunnel that widens with the bass, speeds up on bass hits, and glows along its edges with the treble. It drifts gently during silence. |
 | Tribute (`Tributo`) | `⌘3` | The Apple logo flexes like a subwoofer cone against a black background. Each outward pulse sends a ripple across the background that fades as it expands. |
+| 3D Lake (`Lago 3D`) | `⌘4` | Bass raises the swells, bass hits send rings across the water, and treble brightens the reflections. The water holds still when the audio stops. |
 
 ## Audio diagnostics
 
@@ -46,7 +51,7 @@ The probe measures five seconds of audio and reports the sample rate, the number
 
 ## Implementation
 
-Rust handles the window and audio analysis. Accelerate's vDSP computes the spectrum. Objective-C bridges the Core Audio tap and the Metal effects that GPUI displays in Tunnel and Tribute. The project pins the community distribution of GPUI to version 1.28.1.
+Rust handles the window and audio analysis. Accelerate's vDSP computes the spectrum. Objective-C bridges the Core Audio tap and the Metal effects that GPUI displays in Tunnel, Tribute, and 3D Lake. The project pins the community distribution of GPUI to version 1.28.1.
 
 Run the tests with:
 
