@@ -2,6 +2,10 @@
 
 Espectro is a macOS music visualizer built with Rust and GPUI. Play a song in the Music app and watch it drive a 32-band spectrum, an infinite tunnel, or a rippling tribute to Apple. Espectro captures the Music app's output through a private Core Audio tap and analyzes the samples in memory.
 
+![Espectro demo showing the 32-band spectrum, the infinite tunnel, and fading ripples around the Apple logo](docs/demo.gif)
+
+The demo uses a synthetic audio signal to show all three modes.
+
 ## Requirements
 
 - macOS 14.2 or later
