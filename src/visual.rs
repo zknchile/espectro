@@ -1,5 +1,6 @@
 use crate::{
     audio::Capture,
+    bars::{self, Bars},
     brain::{self, Brain},
     forest::Forest,
     metal_scene::{MetalScene, Scene},
@@ -9,7 +10,7 @@ use crate::{
 use gpui::{
     App, Bounds, Context, CursorStyle, Div, FocusHandle, IntoElement, KeyBinding, Menu, MenuItem,
     MouseButton, Pixels, Point, Role, Stateful, TitlebarOptions, Toggled, Window, WindowBounds,
-    WindowOptions, actions, canvas, div, fill, point, prelude::*, px, rgb, size,
+    WindowOptions, actions, canvas, div, prelude::*, px, rgb, size,
 };
 use std::{
     cell::RefCell,
@@ -179,6 +180,7 @@ struct Visualizer {
     reconnect: mpsc::Sender<()>,
     focus: FocusHandle,
     mode: Mode,
+    bars: Rc<RefCell<Bars>>,
     tunnel: Option<Rc<RefCell<MetalScene>>>,
     tribute: Option<Rc<RefCell<MetalScene>>>,
     lake: Option<Rc<RefCell<MetalScene>>>,
@@ -201,6 +203,7 @@ impl Visualizer {
             reconnect,
             focus,
             mode: Mode::Bars,
+            bars: Rc::new(RefCell::new(Bars::default())),
             tunnel: None,
             tribute: None,
             lake: None,
@@ -272,43 +275,6 @@ impl Visualizer {
     }
 }
 
-fn paint_bars(bounds: Bounds<Pixels>, frame: &Frame, window: &mut Window) {
-    const SEGMENTS: usize = 24;
-    let pitch = bounds.size.width / BAR_COUNT as f32;
-    let bar_width = (pitch - px(4.0)).max(px(1.0));
-    let segment_pitch = bounds.size.height / SEGMENTS as f32;
-    let segment_height = (segment_pitch - px(2.0)).max(px(1.0));
-
-    for (index, (&level, &peak)) in frame.levels.iter().zip(&frame.peaks).enumerate() {
-        let x = bounds.origin.x + pitch * index as f32 + (pitch - bar_width) / 2.0;
-        let bottom = bounds.origin.y + bounds.size.height;
-        let active = (level * SEGMENTS as f32).round() as usize;
-        for segment in 0..SEGMENTS {
-            let y = bottom - segment_pitch * (segment + 1) as f32;
-            let color = if segment >= active {
-                0x17271f
-            } else if segment >= 19 {
-                0xe3f98a
-            } else if segment >= 12 {
-                GREEN
-            } else {
-                0x48d685
-            };
-            window.paint_quad(fill(
-                Bounds::new(point(x, y), size(bar_width, segment_height)),
-                rgb(color),
-            ));
-        }
-        if peak > 0.05 {
-            let y = bottom - segment_pitch - (bounds.size.height - segment_pitch) * peak;
-            window.paint_quad(fill(
-                Bounds::new(point(x, y), size(bar_width, px(2.0))),
-                rgb(0xe3f98a),
-            ));
-        }
-    }
-}
-
 impl Render for Visualizer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let frame = self.frame.lock().unwrap().clone();
@@ -322,17 +288,27 @@ impl Render for Visualizer {
 
         let content = div().relative().flex_1().overflow_hidden().rounded_md();
         let content = match self.mode {
-            Mode::Bars => content.bg(rgb(0x101c15)).p_3().child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, (), window, _| paint_bars(bounds, &frame, window),
+            Mode::Bars => {
+                let renderer = self.bars.clone();
+                content.bg(rgb(bars::BACKGROUND)).p_3().child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, (), window, _| {
+                            renderer.borrow_mut().paint(
+                                bounds,
+                                window,
+                                &frame.levels,
+                                &frame.peaks,
+                            );
+                        },
+                    )
+                    .size_full(),
                 )
-                .size_full(),
-            ),
+            }
             Mode::Brain => {
                 let renderer = self
                     .brain
-                    .get_or_insert_with(|| Rc::new(RefCell::new(Brain::new())))
+                    .get_or_insert_with(|| Rc::new(RefCell::new(Brain::with_metal())))
                     .clone();
                 renderer.borrow_mut().advance(
                     &frame.levels,
@@ -372,7 +348,9 @@ impl Render for Visualizer {
                     .child(
                         canvas(
                             |_, _, _| (),
-                            move |bounds, (), window, _| renderer.borrow().paint(bounds, window),
+                            move |bounds, (), window, _| {
+                                renderer.borrow_mut().paint(bounds, window)
+                            },
                         )
                         .size_full(),
                     )
@@ -391,7 +369,7 @@ impl Render for Visualizer {
                 content.child(
                     canvas(
                         |_, _, _| (),
-                        move |bounds, (), window, _| forest.borrow().paint(bounds, window),
+                        move |bounds, (), window, _| forest.borrow_mut().paint(bounds, window),
                     )
                     .size_full(),
                 )

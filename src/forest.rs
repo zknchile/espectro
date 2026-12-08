@@ -2,10 +2,15 @@ use crate::rhythm::Rhythm;
 use gpui::{Bounds, Pixels, Window, fill, point, px, rgb, size};
 use std::time::Instant;
 
+mod metal;
+use metal::{Artwork, Renderer};
+
 const HEIGHT: i32 = 144;
 const GROUND: i32 = 103;
 const IDLE_SPEED: f32 = 17.0;
 const TILE_VARIANTS: i32 = 128;
+const BASE_JUMP_HEIGHT: i32 = 15;
+const BEAT_JUMP_HEIGHT: i32 = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Wing {
@@ -16,6 +21,7 @@ enum Wing {
 }
 
 pub struct Forest {
+    renderer: Renderer,
     travel: f64,
     speed: f32,
     last_attack: Option<Instant>,
@@ -27,6 +33,7 @@ pub struct Forest {
 impl Default for Forest {
     fn default() -> Self {
         Self {
+            renderer: Renderer::default(),
             travel: 0.0,
             speed: IDLE_SPEED,
             last_attack: None,
@@ -65,32 +72,38 @@ impl Forest {
                 .beat_interval
                 .map_or(0.37, |interval| (interval * 0.8).clamp(0.19, 0.43));
             self.jump_remaining = self.jump_duration;
-            self.jump_height = 15.0 + rhythm.pulse * 10.0;
+            self.jump_height = BASE_JUMP_HEIGHT as f32 + rhythm.pulse * BEAT_JUMP_HEIGHT as f32;
         }
         self.last_attack = last_attack;
     }
 
-    pub fn paint(&self, bounds: Bounds<Pixels>, window: &mut Window) {
+    pub fn paint(&mut self, bounds: Bounds<Pixels>, window: &mut Window) {
         if bounds.size.width <= px(0.0) || bounds.size.height <= px(0.0) {
             return;
         }
         let scale = f32::from(bounds.size.height) / HEIGHT as f32;
         let width = (f32::from(bounds.size.width) / scale).ceil() as i32;
+        let stride = (self.travel / 5.0) as usize % 4;
+        let jump = self.jump_pose();
+        if self
+            .renderer
+            .paint(bounds, window, width, scale, self.travel, jump)
+        {
+            return;
+        }
         let mut scene = PixelScene {
-            bounds,
-            scale,
             width,
             scroll_fraction: 0.0,
-            window,
+            target: Target::Canvas {
+                bounds,
+                scale,
+                window,
+            },
         };
-
-        scene.sky_and_hills(self.travel);
-        scene.far_pines(self.travel);
-        scene.woodland(self.travel);
-        scene.path(self.travel);
-        let stride = (self.travel / 5.0) as usize % 4;
-        scene.duck(stride, self.jump_pose());
-        scene.foreground(self.travel);
+        scene.paint(self.travel, |scene| {
+            scene.duck_shadow(jump.map_or(0, |(lift, _)| lift));
+            scene.duck(stride, jump);
+        });
     }
 
     fn jump_pose(&self) -> Option<(i32, Wing)> {
@@ -111,33 +124,102 @@ impl Forest {
 }
 
 struct PixelScene<'a> {
-    bounds: Bounds<Pixels>,
-    scale: f32,
     width: i32,
     scroll_fraction: f32,
-    window: &'a mut Window,
+    target: Target<'a>,
+}
+
+enum Target<'a> {
+    Canvas {
+        bounds: Bounds<Pixels>,
+        scale: f32,
+        window: &'a mut Window,
+    },
+    Record(&'a mut Artwork),
+}
+
+#[derive(Clone, Copy)]
+struct Scroll {
+    speed: f64,
+    spacing: i32,
+    origin: f64,
+}
+
+impl Scroll {
+    const fn new(speed: f64, spacing: i32) -> Self {
+        Self {
+            speed,
+            spacing,
+            origin: 0.0,
+        }
+    }
+
+    fn visible(self, travel: f64, width: i32) -> (f32, impl Iterator<Item = (usize, i32)>) {
+        let spacing = self.spacing;
+        let scroll =
+            ((travel + self.origin) * self.speed).rem_euclid(f64::from(spacing * TILE_VARIANTS));
+        let offset = scroll as i32;
+        let fraction = (scroll.fract() * 2.0).floor() as f32 * 0.5;
+        let first = offset / spacing - 1;
+        let last = (offset + width) / spacing + 1;
+        let tiles = (first..=last).map(move |tile| {
+            (
+                tile.rem_euclid(TILE_VARIANTS) as usize,
+                tile * spacing - offset,
+            )
+        });
+        (fraction, tiles)
+    }
 }
 
 impl PixelScene<'_> {
+    fn paint(&mut self, travel: f64, duck: impl FnOnce(&mut PixelScene<'_>)) {
+        self.sky_and_hills(travel);
+        self.far_pines(travel);
+        self.woodland(travel);
+        self.path(travel);
+        duck(self);
+        self.foreground(travel);
+    }
+
     fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: u32) {
         self.detail(x as f32, y as f32, w as f32, h as f32, color);
     }
 
+    fn fill_width(&mut self, y: i32, h: i32, color: u32) {
+        if let Target::Record(artwork) = &mut self.target {
+            artwork.push_full_width(y, h, color);
+        } else {
+            self.rect(0, y, self.width, h, color);
+        }
+    }
+
     // Detail coordinates use half units, with edges snapped to display pixels.
     fn detail(&mut self, x: f32, y: f32, w: f32, h: f32, color: u32) {
-        let device = self.window.scale_factor();
+        let (bounds, scale, window) = match &mut self.target {
+            Target::Canvas {
+                bounds,
+                scale,
+                window,
+            } => (bounds, scale, window),
+            Target::Record(artwork) => {
+                artwork.push(x, y, w, h, color);
+                return;
+            }
+        };
+        let device = window.scale_factor();
         let align = |point: f32| px((point * device).round() / device);
-        let ox = f32::from(self.bounds.origin.x);
-        let oy = f32::from(self.bounds.origin.y);
+        let ox = f32::from(bounds.origin.x);
+        let oy = f32::from(bounds.origin.y);
         let x = x - self.scroll_fraction;
-        let left = align(ox + x * self.scale);
-        let right = align(ox + (x + w) * self.scale);
-        let top = align(oy + y * self.scale);
-        let bottom = align(oy + (y + h) * self.scale);
+        let left = align(ox + x * *scale);
+        let right = align(ox + (x + w) * *scale);
+        let top = align(oy + y * *scale);
+        let bottom = align(oy + (y + h) * *scale);
         if left == right || top == bottom {
             return;
         }
-        self.window.paint_quad(fill(
+        window.paint_quad(fill(
             Bounds::new(point(left, top), size(right - left, bottom - top)),
             rgb(color),
         ));
@@ -146,18 +228,25 @@ impl PixelScene<'_> {
     fn tiles(
         &mut self,
         travel: f64,
-        speed: f64,
-        spacing: i32,
-        mut paint: impl FnMut(&mut Self, i32, u32),
+        scroll: Scroll,
+        mut paint: impl FnMut(&mut PixelScene<'_>, i32, u32),
     ) {
-        let scroll = (travel * speed).rem_euclid(f64::from(spacing * TILE_VARIANTS));
-        let offset = scroll as i32;
-        self.scroll_fraction = (scroll.fract() * 2.0).floor() as f32 * 0.5;
-        let first = offset / spacing - 1;
-        let last = (offset + self.width) / spacing + 1;
-        for tile in first..=last {
-            let seed = tile.rem_euclid(TILE_VARIANTS) as u32;
-            paint(self, tile * spacing - offset, hash(seed));
+        if let Target::Record(artwork) = &mut self.target {
+            let width = self.width;
+            artwork.tiles(scroll, |artwork, seed| {
+                let mut tile = PixelScene {
+                    width,
+                    scroll_fraction: 0.0,
+                    target: Target::Record(artwork),
+                };
+                paint(&mut tile, 0, hash(seed));
+            });
+            return;
+        }
+        let (fraction, tiles) = scroll.visible(travel, self.width);
+        self.scroll_fraction = fraction;
+        for (seed, offset) in tiles {
+            paint(self, offset, hash(seed as u32));
         }
         self.scroll_fraction = 0.0;
     }
@@ -191,15 +280,15 @@ impl PixelScene<'_> {
             let (end, to) = pair[1];
             for y in start..end {
                 let t = (y - start) as f32 / (end - start) as f32;
-                self.rect(0, y, self.width, 1, blend(from, to, t));
+                self.fill_width(y, 1, blend(from, to, t));
             }
         }
-        let sun_x = self.width * 5 / 8;
-        self.disk(sun_x, 51, 24, 0xd58a87);
-        self.disk(sun_x, 51, 22, 0xffb88f);
-        self.disk(sun_x, 49, 20, 0xffd5a4);
-        self.disk(sun_x + 1, 46, 17, 0xffe4b9);
-        self.tiles(travel, 0.11, 59, |scene, x, seed| {
+        if let Target::Record(artwork) = &mut self.target {
+            artwork.sun();
+        } else {
+            self.sun(self.width * 5 / 8);
+        }
+        self.tiles(travel, Scroll::new(0.11, 59), |scene, x, seed| {
             let y = 29 + (seed % 28) as i32;
             let mist = blend(0x685d7e, 0xd68f91, (y - 29) as f32 / 28.0);
             scene.rect(x, y, 28, 2, mist);
@@ -225,11 +314,18 @@ impl PixelScene<'_> {
                 scene.detail(ridge, y, right - ridge, 1.5, shadow);
             }
         });
-        self.rect(0, 94, self.width, 10, 0x453f5c);
+        self.fill_width(94, 10, 0x453f5c);
+    }
+
+    fn sun(&mut self, x: i32) {
+        self.disk(x, 51, 24, 0xd58a87);
+        self.disk(x, 51, 22, 0xffb88f);
+        self.disk(x, 49, 20, 0xffd5a4);
+        self.disk(x + 1, 46, 17, 0xffe4b9);
     }
 
     fn far_pines(&mut self, travel: f64) {
-        self.tiles(travel, 0.29, 13, |scene, x, seed| {
+        self.tiles(travel, Scroll::new(0.29, 13), |scene, x, seed| {
             let height = 17 + (seed % 23) as i32;
             let color = [0x4c5368, 0x405365, 0x394d61][(seed / 23 % 3) as usize];
             let base = 101 + (seed / 69 % 5) as i32;
@@ -243,11 +339,11 @@ impl PixelScene<'_> {
                 scene.detail((x - half) as f32, y as f32, half as f32, 0.5, light);
             }
         });
-        self.rect(0, 101, self.width, 7, 0x394d61);
+        self.fill_width(101, 7, 0x394d61);
     }
 
     fn woodland(&mut self, travel: f64) {
-        self.tiles(travel, 0.58, 40, |scene, x, seed| {
+        self.tiles(travel, Scroll::new(0.58, 40), |scene, x, seed| {
             let x = x + (seed % 9) as i32;
             let top = 27 + (seed / 9 % 31) as i32;
             scene.rect(x - 2, top + 9, 5, 105 - top, 0x263f48);
@@ -261,7 +357,7 @@ impl PixelScene<'_> {
             }
         });
 
-        self.tiles(travel, 0.67, 14, |scene, x, seed| {
+        self.tiles(travel, Scroll::new(0.67, 14), |scene, x, seed| {
             let height = 4 + (seed % 8) as i32;
             let y = 105 - height;
             scene.rect(x + 1, y + 2, 14, height, 0x24464b);
@@ -305,9 +401,9 @@ impl PixelScene<'_> {
             (GROUND + 9, 12, 0x384c49),
             (GROUND + 21, 20, 0x263b40),
         ] {
-            self.rect(0, y, self.width, height, color);
+            self.fill_width(y, height, color);
         }
-        self.tiles(travel, 1.0, 16, |scene, x, seed| {
+        self.tiles(travel, Scroll::new(1.0, 16), |scene, x, seed| {
             let x = x + (seed % 7) as i32;
             let y = GROUND + 3 + (seed / 17 % 31) as i32;
             scene.rect(x, y, 6, 2, 0x1e3438);
@@ -327,6 +423,11 @@ impl PixelScene<'_> {
         });
     }
 
+    fn duck_shadow(&mut self, lift: i32) {
+        let shadow = 26 - lift / 3;
+        self.rect(self.width / 2 - shadow / 2, GROUND + 1, shadow, 2, 0x384c40);
+    }
+
     fn duck(&mut self, stride: usize, jump: Option<(i32, Wing)>) {
         let x = self.width / 2;
         let lift = jump.map_or(0, |(lift, _)| lift);
@@ -336,8 +437,6 @@ impl PixelScene<'_> {
             0
         };
         let y = GROUND - 25 - lift + bob;
-        let shadow = 26 - lift / 3;
-        self.rect(x - shadow / 2, GROUND + 1, shadow, 2, 0x384c40);
 
         let (back, front) = if jump.is_some() {
             ((-7, -10, GROUND - lift - 3), (0, 3, GROUND - lift - 2))
@@ -512,20 +611,27 @@ impl PixelScene<'_> {
     }
 
     fn foreground(&mut self, travel: f64) {
-        self.tiles(travel + 42.0, 1.53, 105, |scene, x, seed| {
-            let tree_x = x + (seed % 19) as i32;
-            let trunk = 6 + (seed >> 5) as i32 % 9;
-            let height = 63 + (seed >> 10) as i32 % 64;
-            let base = 116 + (seed >> 17) as i32 % 6;
-            scene.foreground_tree(tree_x, base, trunk, height);
+        self.tiles(
+            travel,
+            Scroll {
+                origin: 42.0,
+                ..Scroll::new(1.53, 105)
+            },
+            |scene, x, seed| {
+                let tree_x = x + (seed % 19) as i32;
+                let trunk = 6 + (seed >> 5) as i32 % 9;
+                let height = 63 + (seed >> 10) as i32 % 64;
+                let base = 116 + (seed >> 17) as i32 % 6;
+                scene.foreground_tree(tree_x, base, trunk, height);
 
-            let bush_x = x + 52 + (seed >> 20) as i32 % 18;
-            let bush_width = 20 + (seed >> 24) as i32 % 17;
-            let bush_height = 9 + (seed >> 27) as i32 % 13;
-            scene.foreground_bush(bush_x, base + 3, bush_width, bush_height);
-        });
+                let bush_x = x + 52 + (seed >> 20) as i32 % 18;
+                let bush_width = 20 + (seed >> 24) as i32 % 17;
+                let bush_height = 9 + (seed >> 27) as i32 % 13;
+                scene.foreground_bush(bush_x, base + 3, bush_width, bush_height);
+            },
+        );
 
-        self.tiles(travel, 1.6, 27, |scene, x, seed| {
+        self.tiles(travel, Scroll::new(1.6, 27), |scene, x, seed| {
             let y = 126 + (seed % 12) as i32;
             scene.rect(x - 7, y + 6, 24, HEIGHT - y - 6, 0x14282e);
             scene.rect(x - 1, y + 2, 13, 6, 0x1a333a);

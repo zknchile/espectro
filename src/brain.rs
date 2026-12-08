@@ -2,8 +2,15 @@ use crate::{rhythm::Rhythm, spectrum::BAR_COUNT};
 use gpui::{Bounds, Path, Pixels, Point, Window, point, px, rgb};
 use std::{f32::consts::TAU, time::Instant};
 
+mod metal;
+use metal::MetalBrain;
+
 pub const BACKGROUND: u32 = 0x080b18;
 pub const BAND_COLORS: [u32; 3] = [0xff9b63, 0x5de2ff, 0xb892ff];
+
+fn projection_scale(bounds: Bounds<Pixels>) -> Pixels {
+    (bounds.size.width * 0.275).min(bounds.size.height * 0.40)
+}
 
 const GOLDEN_ANGLE: f32 = 2.399_963_1;
 const HEMISPHERE_NODES: usize = 780;
@@ -69,6 +76,7 @@ struct Projection {
 }
 
 pub struct Brain {
+    metal: Option<MetalBrain>,
     neurons: Vec<Neuron>,
     connections: Vec<(usize, usize)>,
     origins: [Vec<usize>; 3],
@@ -85,6 +93,7 @@ pub struct Brain {
 impl Brain {
     pub fn new() -> Self {
         let mut brain = Self {
+            metal: None,
             neurons: neurons(),
             connections: Vec::new(),
             origins: Default::default(),
@@ -103,6 +112,12 @@ impl Brain {
                 brain.origins[neuron.band].push(index);
             }
         }
+        brain
+    }
+
+    pub fn with_metal() -> Self {
+        let mut brain = Self::new();
+        brain.metal = MetalBrain::new(&brain.neurons, &brain.connections);
         brain
     }
 
@@ -226,9 +241,24 @@ impl Brain {
         }
     }
 
-    pub fn paint(&self, bounds: Bounds<Pixels>, window: &mut Window) {
+    pub fn paint(&mut self, bounds: Bounds<Pixels>, window: &mut Window) {
+        if let Some(renderer) = &mut self.metal
+            && renderer.paint(
+                bounds,
+                window,
+                [self.yaw, self.pitch],
+                self.levels,
+                &self.impulses,
+            )
+        {
+            return;
+        }
+        self.paint_canvas(bounds, window);
+    }
+
+    fn paint_canvas(&self, bounds: Bounds<Pixels>, window: &mut Window) {
         let center = bounds.center();
-        let scale = (bounds.size.width * 0.275).min(bounds.size.height * 0.40);
+        let scale = projection_scale(bounds);
         let (sin_yaw, cos_yaw) = self.yaw.sin_cos();
         let (sin_pitch, cos_pitch) = self.pitch.sin_cos();
         let projected: Vec<_> = self

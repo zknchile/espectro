@@ -1,6 +1,8 @@
 mod audio;
 
 #[cfg(feature = "visual")]
+mod bars;
+#[cfg(feature = "visual")]
 mod brain;
 #[cfg(feature = "visual")]
 mod forest;

@@ -2,6 +2,8 @@
 #import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import "brain_renderer.h"
+#import "forest_renderer.h"
 
 typedef struct {
     float radius;
@@ -19,6 +21,20 @@ typedef struct {
 } VisualParameters;
 
 _Static_assert(sizeof(VisualParameters) == 64, "VisualParameters must match Rust and Metal");
+
+typedef struct {
+    float origin[2], size[2], deviceSize[2];
+    float deviceScale, padding;
+    float levels[32], peaks[32];
+} BarsParameters;
+
+_Static_assert(sizeof(BarsParameters) == 288, "BarsParameters must match Rust and Metal");
+
+typedef struct {
+    const void *bytes;
+    size_t length;
+    const VisualParameters *reuseKey;
+} ComputeParameters;
 
 static id<MTLTexture> create_apple_mask(id<MTLDevice> device) {
     NSImage *apple = [NSImage imageWithSystemSymbolName:@"apple.logo" accessibilityDescription:nil];
@@ -56,10 +72,14 @@ static id<MTLTexture> create_apple_mask(id<MTLDevice> device) {
     return texture;
 }
 
+typedef id (^RendererFactory)(id<MTLDevice> device, id<MTLLibrary> library, NSError **error);
+typedef id<MTLTexture> (^PrepareImage)(id<MTLCommandBuffer> command, size_t width, size_t height);
+
 @interface EspectroMetalSurface : NSObject {
     id<MTLCommandQueue> _queue;
     id<MTLComputePipelineState> _pipeline;
     id<MTLTexture> _appleMask;
+    id _renderer;
     CVMetalTextureCacheRef _cache;
     CVPixelBufferPoolRef _pool;
     size_t _width;
@@ -69,19 +89,31 @@ static id<MTLTexture> create_apple_mask(id<MTLDevice> device) {
     BOOL _rendering;
     BOOL _failed;
     CVPixelBufferRef _latest;
+    BOOL _latestHasKey;
+    VisualParameters _latestKey;
 }
 - (instancetype)initWithSource:(NSString *)source kernelName:(NSString *)kernelName
-                   appleTribute:(bool)appleTribute error:(NSError **)error;
+                   appleTribute:(bool)appleTribute rendererFactory:(RendererFactory)rendererFactory
+                          error:(NSError **)error;
 - (CVPixelBufferRef)copyFrameWithWidth:(size_t)width
                                height:(size_t)height
-                           parameters:(const VisualParameters *)parameters
+                           parameters:(ComputeParameters)parameters
+                          prepareImage:(PrepareImage)prepareImage
+                               failed:(bool *)failed CF_RETURNS_RETAINED;
+- (CVPixelBufferRef)copyBrainWithWidth:(size_t)width height:(size_t)height
+                                frame:(const BrainFrame *)frame impulses:(const BrainImpulse *)impulses
+                                count:(size_t)impulseCount failed:(bool *)failed CF_RETURNS_RETAINED;
+- (CVPixelBufferRef)copyForestWithWidth:(size_t)width height:(size_t)height
+                                 frame:(const ForestFrame *)frame runs:(const ForestRun *)runs
+                         instanceCount:(uint32_t)instanceCount
                                failed:(bool *)failed CF_RETURNS_RETAINED;
 @end
 
 @implementation EspectroMetalSurface
 
 - (instancetype)initWithSource:(NSString *)source kernelName:(NSString *)kernelName
-                   appleTribute:(bool)appleTribute error:(NSError **)error {
+                   appleTribute:(bool)appleTribute rendererFactory:(RendererFactory)rendererFactory
+                          error:(NSError **)error {
     self = [super init];
     if (!self) return nil;
 
@@ -93,6 +125,10 @@ static id<MTLTexture> create_apple_mask(id<MTLDevice> device) {
     _pipeline = [device newComputePipelineStateWithFunction:function error:error];
     if (!_pipeline || CVMetalTextureCacheCreate(NULL, NULL, device, NULL, &_cache) != kCVReturnSuccess) {
         return nil;
+    }
+    if (rendererFactory) {
+        _renderer = rendererFactory(device, library, error);
+        if (!_renderer) return nil;
     }
     if (appleTribute) {
         _appleMask = create_apple_mask(device);
@@ -123,7 +159,8 @@ static id<MTLTexture> create_apple_mask(id<MTLDevice> device) {
     return CVPixelBufferPoolCreate(NULL, NULL, (__bridge CFDictionaryRef)attributes, &_pool) == kCVReturnSuccess;
 }
 
-- (BOOL)submitWithWidth:(size_t)width height:(size_t)height parameters:(const VisualParameters *)parameters {
+- (BOOL)submitWithWidth:(size_t)width height:(size_t)height
+              parameters:(ComputeParameters)parameters prepareImage:(PrepareImage)prepareImage {
     if (![self preparePoolWithWidth:width height:height]) return NO;
 
     NSDictionary *allocation = @{(__bridge NSString *)kCVPixelBufferPoolAllocationThresholdKey: @6};
@@ -153,6 +190,11 @@ static id<MTLTexture> create_apple_mask(id<MTLDevice> device) {
         );
     }
     id<MTLCommandBuffer> command = [_queue commandBuffer];
+    id<MTLTexture> input = _appleMask;
+    if (result == kCVReturnSuccess && prepareImage) {
+        input = prepareImage(command, width / 2, height / 2);
+        if (!input) result = kCVReturnError;
+    }
     id<MTLComputeCommandEncoder> encoder = result == kCVReturnSuccess ? [command computeCommandEncoder] : nil;
     if (!encoder) {
         if (uv) CFRelease(uv);
@@ -164,11 +206,13 @@ static id<MTLTexture> create_apple_mask(id<MTLDevice> device) {
     [encoder setComputePipelineState:_pipeline];
     [encoder setTexture:CVMetalTextureGetTexture(y) atIndex:0];
     [encoder setTexture:CVMetalTextureGetTexture(uv) atIndex:1];
-    if (_appleMask) [encoder setTexture:_appleMask atIndex:2];
-    [encoder setBytes:parameters length:sizeof(*parameters) atIndex:0];
+    if (input) [encoder setTexture:input atIndex:2];
+    if (parameters.length) [encoder setBytes:parameters.bytes length:parameters.length atIndex:0];
     [encoder dispatchThreads:MTLSizeMake(width / 2, height / 2, 1)
        threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
     [encoder endEncoding];
+    BOOL hasKey = parameters.reuseKey != NULL;
+    VisualParameters key = hasKey ? *parameters.reuseKey : (VisualParameters){0};
     [command addCompletedHandler:^(id<MTLCommandBuffer> finished) {
         CFRelease(y);
         CFRelease(uv);
@@ -176,6 +220,8 @@ static id<MTLTexture> create_apple_mask(id<MTLDevice> device) {
             if (finished.status == MTLCommandBufferStatusCompleted) {
                 if (self->_latest) CVPixelBufferRelease(self->_latest);
                 self->_latest = frame;
+                self->_latestHasKey = hasKey;
+                if (hasKey) self->_latestKey = key;
             } else {
                 NSLog(@"Espectro Metal: %@", finished.error);
                 CVPixelBufferRelease(frame);
@@ -188,14 +234,25 @@ static id<MTLTexture> create_apple_mask(id<MTLDevice> device) {
     return YES;
 }
 
+- (BOOL)canReuseFrameWithWidth:(size_t)width height:(size_t)height key:(const VisualParameters *)key {
+    // Only a completed frame can satisfy a request, including after a resize
+    // or when playback stops while a different frame is still in flight.
+    return key && _latest && _latestHasKey
+        && CVPixelBufferGetWidth(_latest) == width
+        && CVPixelBufferGetHeight(_latest) == height
+        && memcmp(key, &_latestKey, sizeof(*key)) == 0;
+}
+
 - (CVPixelBufferRef)copyFrameWithWidth:(size_t)width
                                height:(size_t)height
-                           parameters:(const VisualParameters *)parameters
+                           parameters:(ComputeParameters)parameters
+                          prepareImage:(PrepareImage)prepareImage
                                failed:(bool *)failed {
     @synchronized (self) {
-        if (!_rendering && !_failed) {
+        if (!_rendering && !_failed
+            && ![self canReuseFrameWithWidth:width height:height key:parameters.reuseKey]) {
             _rendering = YES;
-            if (![self submitWithWidth:width height:height parameters:parameters]) {
+            if (![self submitWithWidth:width height:height parameters:parameters prepareImage:prepareImage]) {
                 _failed = YES;
                 _rendering = NO;
             }
@@ -203,6 +260,31 @@ static id<MTLTexture> create_apple_mask(id<MTLDevice> device) {
         *failed = _failed;
         return _latest ? CVPixelBufferRetain(_latest) : NULL;
     }
+}
+
+- (CVPixelBufferRef)copyBrainWithWidth:(size_t)width height:(size_t)height
+                                frame:(const BrainFrame *)frame impulses:(const BrainImpulse *)impulses
+                                count:(size_t)impulseCount failed:(bool *)failed {
+    EspectroBrainRenderer *brain = _renderer;
+    return [self copyFrameWithWidth:width height:height parameters:(ComputeParameters){0}
+        prepareImage:^id<MTLTexture>(id<MTLCommandBuffer> command, size_t w, size_t h) {
+            return [brain encodeIn:command width:w height:h frame:frame impulses:impulses count:impulseCount];
+        } failed:failed];
+}
+
+- (CVPixelBufferRef)copyForestWithWidth:(size_t)width height:(size_t)height
+                                 frame:(const ForestFrame *)frame runs:(const ForestRun *)runs
+                         instanceCount:(uint32_t)instanceCount failed:(bool *)failed {
+    EspectroForestRenderer *forest = _renderer;
+    CVPixelBufferRef image = [self copyFrameWithWidth:width height:height parameters:(ComputeParameters){0}
+        prepareImage:^id<MTLTexture>(id<MTLCommandBuffer> command, size_t w, size_t h) {
+            return [forest encodeIn:command width:w height:h frame:frame runs:runs instanceCount:instanceCount];
+        } failed:failed];
+    if (image && (CVPixelBufferGetWidth(image) != width || CVPixelBufferGetHeight(image) != height)) {
+        CVPixelBufferRelease(image);
+        return NULL;
+    }
+    return image;
 }
 @end
 
@@ -212,17 +294,84 @@ void *espectro_metal_create(const char *source, size_t length, const char *kerne
         NSString *kernelName = [NSString stringWithUTF8String:kernel_name];
         NSError *error = nil;
         EspectroMetalSurface *surface = [[EspectroMetalSurface alloc] initWithSource:shader kernelName:kernelName
-                                                                    appleTribute:apple_tribute error:&error];
+            appleTribute:apple_tribute rendererFactory:nil error:&error];
         if (!surface && error) NSLog(@"Espectro Metal: %@", error);
         return (__bridge_retained void *)surface;
     }
 }
 
 CVPixelBufferRef espectro_metal_frame(void *surface, size_t width, size_t height,
-                                      const VisualParameters *parameters, bool *failed) {
+                                      const VisualParameters *parameters, bool reuse_unchanged,
+                                      bool *failed) {
     @autoreleasepool {
         return [(__bridge EspectroMetalSurface *)surface copyFrameWithWidth:width height:height
-                                                        parameters:parameters failed:failed];
+            parameters:(ComputeParameters){parameters, sizeof(*parameters), reuse_unchanged ? parameters : NULL}
+            prepareImage:nil failed:failed];
+    }
+}
+
+CVPixelBufferRef espectro_bars_frame(void *surface, size_t width, size_t height,
+                                     const BarsParameters *parameters, bool *failed) {
+    @autoreleasepool {
+        CVPixelBufferRef image = [(__bridge EspectroMetalSurface *)surface copyFrameWithWidth:width height:height
+            parameters:(ComputeParameters){.bytes = parameters, .length = sizeof(*parameters)}
+            prepareImage:nil failed:failed];
+        if (image && (CVPixelBufferGetWidth(image) != width || CVPixelBufferGetHeight(image) != height)) {
+            CVPixelBufferRelease(image);
+            return NULL;
+        }
+        return image;
+    }
+}
+
+void *espectro_brain_create(const char *source, size_t length,
+                            const BrainNeuron *neurons, size_t neuron_count,
+                            const uint32_t (*edges)[2], size_t edge_count) {
+    @autoreleasepool {
+        NSString *shader = [[NSString alloc] initWithBytes:source length:length encoding:NSUTF8StringEncoding];
+        NSError *error = nil;
+        EspectroMetalSurface *surface = [[EspectroMetalSurface alloc] initWithSource:shader
+            kernelName:@"surface_rgb" appleTribute:NO
+            rendererFactory:^id(id<MTLDevice> device, id<MTLLibrary> library, NSError **factoryError) {
+                return [[EspectroBrainRenderer alloc] initWithDevice:device library:library
+                    neurons:neurons count:neuron_count edges:edges count:edge_count error:factoryError];
+            } error:&error];
+        if (!surface && error) NSLog(@"Espectro Metal (Cerebro 3D): %@", error);
+        return (__bridge_retained void *)surface;
+    }
+}
+
+CVPixelBufferRef espectro_brain_frame(void *surface, size_t width, size_t height,
+                                      const BrainFrame *frame, const BrainImpulse *impulses,
+                                      size_t impulse_count, bool *failed) {
+    @autoreleasepool {
+        return [(__bridge EspectroMetalSurface *)surface copyBrainWithWidth:width height:height
+            frame:frame impulses:impulses count:impulse_count failed:failed];
+    }
+}
+
+void *espectro_forest_create(const char *source, size_t length,
+                             const ForestRect *rectangles, size_t rectangle_count) {
+    @autoreleasepool {
+        NSString *shader = [[NSString alloc] initWithBytes:source length:length encoding:NSUTF8StringEncoding];
+        NSError *error = nil;
+        EspectroMetalSurface *surface = [[EspectroMetalSurface alloc] initWithSource:shader
+            kernelName:@"surface_rgb" appleTribute:NO
+            rendererFactory:^id(id<MTLDevice> device, id<MTLLibrary> library, NSError **factoryError) {
+                return [[EspectroForestRenderer alloc] initWithDevice:device library:library
+                    rectangles:rectangles count:rectangle_count error:factoryError];
+            } error:&error];
+        if (!surface && error) NSLog(@"Espectro Metal (Bosque 32 bits): %@", error);
+        return (__bridge_retained void *)surface;
+    }
+}
+
+CVPixelBufferRef espectro_forest_frame(void *surface, size_t width, size_t height,
+                                       const ForestFrame *frame, const ForestRun *runs,
+                                       uint32_t instance_count, bool *failed) {
+    @autoreleasepool {
+        return [(__bridge EspectroMetalSurface *)surface copyForestWithWidth:width height:height
+            frame:frame runs:runs instanceCount:instance_count failed:failed];
     }
 }
 

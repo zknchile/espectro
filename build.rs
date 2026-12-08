@@ -30,7 +30,13 @@ fn main() {
     let mut sources = vec!["native/audio.m"];
     let mut frameworks = vec!["CoreAudio", "Foundation"];
     if env::var_os("CARGO_FEATURE_VISUAL").is_some() {
-        sources.push("native/metal_surface.m");
+        sources.extend([
+            "native/metal_surface.m",
+            "native/brain_renderer.m",
+            "native/forest_renderer.m",
+        ]);
+        println!("cargo:rerun-if-changed=native/brain_renderer.h");
+        println!("cargo:rerun-if-changed=native/forest_renderer.h");
         frameworks.extend(["AppKit", "CoreGraphics", "CoreVideo", "Metal"]);
     }
 

@@ -43,6 +43,7 @@ unsafe extern "C" {
         width: usize,
         height: usize,
         parameters: &Parameters,
+        reuse_unchanged: bool,
         failed: &mut bool,
     ) -> *mut CVPixelBuffer;
     fn espectro_metal_destroy(surface: *mut c_void);
@@ -180,6 +181,7 @@ impl MetalScene {
                 width,
                 height,
                 &parameters,
+                matches!(self.scene, Scene::Lake),
                 &mut failed,
             )
         };
