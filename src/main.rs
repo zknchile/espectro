@@ -3,6 +3,8 @@ mod audio;
 #[cfg(feature = "visual")]
 mod brain;
 #[cfg(feature = "visual")]
+mod forest;
+#[cfg(feature = "visual")]
 mod metal_scene;
 #[cfg(feature = "visual")]
 mod rhythm;

@@ -1,6 +1,7 @@
 use crate::{
     audio::Capture,
     brain::{self, Brain},
+    forest::Forest,
     metal_scene::{MetalScene, Scene},
     rhythm::{Rhythm, RhythmDetector},
     spectrum::{BAR_COUNT, Spectrum},
@@ -21,7 +22,15 @@ use std::{
 
 actions!(
     espectro,
-    [Quit, ShowBars, ShowTunnel, ShowTribute, ShowLake, ShowBrain]
+    [
+        Quit,
+        ShowBars,
+        ShowTunnel,
+        ShowTribute,
+        ShowLake,
+        ShowBrain,
+        ShowForest
+    ]
 );
 
 const GREEN: u32 = 0x83ff9f;
@@ -58,6 +67,7 @@ struct Frame {
     peaks: [f32; BAR_COUNT],
     rhythm: Rhythm,
     audio_active: bool,
+    last_bass_attack: Option<Instant>,
 }
 
 impl Frame {
@@ -68,6 +78,7 @@ impl Frame {
             peaks: [0.0; BAR_COUNT],
             rhythm: Rhythm::default(),
             audio_active: false,
+            last_bass_attack: None,
         }
     }
 }
@@ -106,6 +117,9 @@ fn analyze(commands: mpsc::Receiver<()>, published: Arc<Mutex<Frame>>) {
                 };
                 let treble = target[22..].iter().sum::<f32>() / (BAR_COUNT - 22) as f32;
                 frame.rhythm = detector.update(chunk, treble, elapsed);
+                if frame.rhythm.attacked {
+                    frame.last_bass_attack = Some(now);
+                }
                 // Capture buffers can arrive less often than the visual refreshes.
                 frame.audio_active = last_signal
                     .is_some_and(|signal| now.duration_since(signal) < AUDIO_BUFFER_GRACE);
@@ -157,6 +171,7 @@ enum Mode {
     AppleTribute,
     Lake,
     Brain,
+    Forest,
 }
 
 struct Visualizer {
@@ -169,6 +184,8 @@ struct Visualizer {
     lake: Option<Rc<RefCell<MetalScene>>>,
     brain: Option<Rc<RefCell<Brain>>>,
     brain_drag: Option<Point<Pixels>>,
+    forest: Rc<RefCell<Forest>>,
+    forest_frame: Instant,
 }
 
 impl Visualizer {
@@ -189,12 +206,14 @@ impl Visualizer {
             lake: None,
             brain: None,
             brain_drag: None,
+            forest: Rc::new(RefCell::new(Forest::default())),
+            forest_frame: Instant::now(),
         }
     }
 
     fn select(&mut self, mode: Mode, cx: &mut Context<Self>) {
         let scene = match mode {
-            Mode::Bars | Mode::Brain => None,
+            Mode::Bars | Mode::Brain | Mode::Forest => None,
             Mode::Tunnel => Some((&mut self.tunnel, Scene::Tunnel)),
             Mode::AppleTribute => Some((&mut self.tribute, Scene::AppleTribute)),
             Mode::Lake => Some((&mut self.lake, Scene::Lake)),
@@ -205,6 +224,15 @@ impl Visualizer {
                 .is_none_or(|renderer| renderer.borrow().failed())
         {
             *renderer = MetalScene::new(scene).map(|renderer| Rc::new(RefCell::new(renderer)));
+        }
+        if mode == Mode::Forest && self.mode != Mode::Forest {
+            self.forest_frame = Instant::now();
+            self.forest.borrow_mut().advance(
+                0.0,
+                Rhythm::default(),
+                false,
+                self.frame.lock().unwrap().last_bass_attack,
+            );
         }
         self.brain_drag = None;
         self.mode = mode;
@@ -349,12 +377,31 @@ impl Render for Visualizer {
                         .size_full(),
                     )
             }
+            Mode::Forest => {
+                let now = Instant::now();
+                let elapsed = (now - self.forest_frame).as_secs_f32().min(0.05);
+                self.forest_frame = now;
+                let forest = self.forest.clone();
+                forest.borrow_mut().advance(
+                    elapsed,
+                    frame.rhythm,
+                    frame.audio_active,
+                    frame.last_bass_attack,
+                );
+                content.child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, (), window, _| forest.borrow().paint(bounds, window),
+                    )
+                    .size_full(),
+                )
+            }
             mode => {
                 let (renderer, background) = match mode {
                     Mode::Tunnel => (&self.tunnel, 0x080916),
                     Mode::AppleTribute => (&self.tribute, 0x000000),
                     Mode::Lake => (&self.lake, 0x080b17),
-                    Mode::Bars | Mode::Brain => unreachable!(),
+                    Mode::Bars | Mode::Brain | Mode::Forest => unreachable!(),
                 };
                 let content = content.bg(rgb(background));
                 match renderer.clone() {
@@ -394,6 +441,7 @@ impl Render for Visualizer {
             )
             .on_action(cx.listener(|this, _: &ShowLake, _, cx| this.select(Mode::Lake, cx)))
             .on_action(cx.listener(|this, _: &ShowBrain, _, cx| this.select(Mode::Brain, cx)))
+            .on_action(cx.listener(|this, _: &ShowForest, _, cx| this.select(Mode::Forest, cx)))
             .size_full()
             .flex()
             .flex_col()
@@ -452,6 +500,13 @@ impl Render for Visualizer {
                                 "Cerebro 3D",
                                 "Meta+5",
                                 Mode::Brain,
+                                cx,
+                            ))
+                            .child(self.mode_button(
+                                "mode-forest",
+                                "Bosque 32 bits",
+                                "Meta+6",
+                                Mode::Forest,
                                 cx,
                             )),
                     )
@@ -533,6 +588,7 @@ pub fn run() -> ExitCode {
             KeyBinding::new("cmd-3", ShowTribute, None),
             KeyBinding::new("cmd-4", ShowLake, None),
             KeyBinding::new("cmd-5", ShowBrain, None),
+            KeyBinding::new("cmd-6", ShowForest, None),
         ]);
         cx.set_menus([
             Menu::new("Espectro").items([MenuItem::action("Salir de Espectro", Quit)]),
@@ -542,6 +598,7 @@ pub fn run() -> ExitCode {
                 MenuItem::action("Tributo", ShowTribute),
                 MenuItem::action("Lago 3D", ShowLake),
                 MenuItem::action("Cerebro 3D", ShowBrain),
+                MenuItem::action("Bosque 32 bits", ShowForest),
             ]),
         ]);
         cx.on_window_closed(|cx, _| {

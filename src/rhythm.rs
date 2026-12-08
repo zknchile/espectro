@@ -5,6 +5,8 @@ pub struct Rhythm {
     pub bass: f32,
     pub treble: f32,
     pub pulse: f32,
+    pub attacked: bool,
+    pub beat_interval: Option<f32>,
 }
 
 pub struct RhythmDetector {
@@ -14,6 +16,7 @@ pub struct RhythmDetector {
     baseline: f32,
     previous_excess: f32,
     cooldown: f32,
+    time_since_attack: f32,
     rhythm: Rhythm,
 }
 
@@ -30,6 +33,7 @@ impl RhythmDetector {
             baseline: 0.0,
             previous_excess: 0.0,
             cooldown: 0.0,
+            time_since_attack: f32::INFINITY,
             rhythm: Rhythm::default(),
         }
     }
@@ -48,11 +52,26 @@ impl RhythmDetector {
         // A bass attack must rise above the recent envelope and clear the refractory period.
         let excess = self.envelope - self.baseline * 1.25;
         self.cooldown -= elapsed;
+        self.time_since_attack += elapsed;
+        if self.time_since_attack > 1.6 {
+            self.rhythm.beat_interval = None;
+        }
         self.rhythm.pulse *= (-elapsed / 0.17).exp();
-        if self.cooldown <= 0.0 && excess > 0.003 && excess - self.previous_excess > 0.0007 {
+        self.rhythm.attacked =
+            self.cooldown <= 0.0 && excess > 0.003 && excess - self.previous_excess > 0.0007;
+        if self.rhythm.attacked {
             let strength = (excess / (self.baseline + 0.003)).clamp(0.43, 1.0);
             self.rhythm.pulse = self.rhythm.pulse.max(strength);
             self.cooldown = 0.19;
+            if (0.23..=1.1).contains(&self.time_since_attack) {
+                let interval = self.time_since_attack;
+                self.rhythm.beat_interval = Some(
+                    self.rhythm
+                        .beat_interval
+                        .map_or(interval, |previous| previous + (interval - previous) * 0.24),
+                );
+            }
+            self.time_since_attack = 0.0;
         }
         self.previous_excess = excess;
         self.rhythm.bass = (self.envelope * 26.0).sqrt().clamp(0.0, 1.0);
@@ -70,6 +89,7 @@ mod tests {
         let mut detector = RhythmDetector::new(48_000.0);
         let mut previous = 0.0;
         let mut attacks = Vec::new();
+        let mut interval = None;
         for frame in 0..250 {
             let playing = (20..190).contains(&frame) && (frame >= 100 || frame % 40 < 26);
             let samples: [f32; 480] = std::array::from_fn(|index| {
@@ -83,8 +103,14 @@ mod tests {
             if rhythm.pulse > previous + 0.05 {
                 attacks.push(frame);
             }
+            assert_eq!(rhythm.attacked, attacks.last() == Some(&frame));
+            if rhythm.attacked {
+                interval = rhythm.beat_interval;
+            }
             previous = rhythm.pulse;
         }
+        assert!((0.36..0.44).contains(&interval.unwrap()));
+        assert_eq!(detector.rhythm.beat_interval, None);
         assert_eq!(attacks.len(), 3, "{attacks:?}");
         for (attack, onset) in attacks.into_iter().zip([20, 40, 80]) {
             assert!((onset..=onset + 4).contains(&attack));

@@ -295,6 +295,7 @@ mod tests {
             bass: 0.8,
             treble: 0.5,
             pulse: 0.9,
+            ..Rhythm::default()
         };
         parameters.advance_lake(&mut ripples, 0.05, Some(beat));
         let paused = parameters;

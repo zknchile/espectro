@@ -1,10 +1,10 @@
 # Espectro
 
-Espectro is a macOS music visualizer built with Rust and GPUI. Play a song in the Music app and watch it drive a 32-band spectrum, an infinite tunnel, a rippling tribute to Apple, a 3D lake backed by a misty forest at sunset, or a 3D brain with a glowing neural network. Espectro captures the Music app's output through a private Core Audio tap and analyzes the samples in memory.
+Espectro is a macOS music visualizer built with Rust and GPUI. Play a song in the Music app and watch it drive a 32-band spectrum, an infinite tunnel, a rippling tribute to Apple, a 3D lake at sunset, a 3D brain with a glowing neural network, or a pixel-art forest with a duck that jumps on bass hits. Espectro captures the Music app's output through a private Core Audio tap and analyzes the samples in memory.
 
-![Espectro demo opening with colored pulses traveling through a rotating 3D brain, followed by the spectrum, tunnel, Apple tribute, and 3D lake](docs/espectro-demo.gif)
+![Espectro demo opening with a duck jumping through a scrolling pixel-art forest, followed by the rotating 3D brain, spectrum, tunnel, Apple tribute, and 3D lake](docs/espectro-six-modes.gif)
 
-The demo opens with 3D Brain, then shows Bars, Tunnel, Tribute, and 3D Lake using a synthetic audio signal.
+The demo uses a synthetic audio signal and opens with 32-bit Forest, followed by 3D Brain, Bars, Tunnel, Tribute, and 3D Lake.
 
 ## Requirements
 
@@ -34,6 +34,7 @@ Use the mode picker, the **Visualization** (`Visualización`) menu, or these sho
 | Tribute (`Tributo`) | `⌘3` | The Apple logo flexes like a subwoofer cone against a black background. Each outward pulse sends a ripple across the background that fades as it expands. |
 | 3D Lake (`Lago 3D`) | `⌘4` | Bass raises the swells, bass hits send rings across the water, and treble brightens the reflections. The water holds still when the audio stops. |
 | 3D Brain (`Cerebro 3D`) | `⌘5` | The brain makes a full turn about every 24 seconds. Bass, mids, and treble send orange, cyan, and violet pulses along its neural network. Drag to rotate or tilt the brain. Automatic rotation resumes when you release. |
+| 32-bit Forest (`Bosque 32 bits`) | `⌘6` | A centered duck waddles through five pixel-art layers with a 32-bit-era style. The scenery scrolls to the estimated beat, and the duck jumps and flaps its wings on bass hits. The forest keeps moving slowly in silence. |
 
 ## Audio diagnostics
 
@@ -48,7 +49,7 @@ The probe measures five seconds of audio and reports the sample rate, the number
 
 ## Implementation
 
-Rust handles the window and audio analysis. Accelerate's vDSP computes the spectrum. Objective-C bridges the Core Audio tap and the Metal effects that GPUI displays in Tunnel, Tribute, and 3D Lake. The 3D Brain mode builds a network of connected points in Rust and draws its 3D projection on a GPUI canvas. The project pins the community distribution of GPUI to version 1.28.1.
+Rust handles the window and audio analysis. Accelerate's vDSP computes the spectrum. Objective-C bridges the Core Audio tap and the Metal effects that GPUI displays in Tunnel, Tribute, and 3D Lake. The 3D Brain and 32-bit Forest modes draw on a GPUI canvas. The forest uses the estimated interval between bass hits to set the scrolling speed. The project pins the community distribution of GPUI to version 1.28.1.
 
 Run the tests with:
 
