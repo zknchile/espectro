@@ -37,7 +37,7 @@ fn main() {
         ]);
         println!("cargo:rerun-if-changed=native/brain_renderer.h");
         println!("cargo:rerun-if-changed=native/forest_renderer.h");
-        frameworks.extend(["AppKit", "CoreGraphics", "CoreVideo", "Metal"]);
+        frameworks.extend(["AppKit", "CoreGraphics", "CoreVideo", "ImageIO", "Metal"]);
     }
 
     let mut objects = Vec::new();

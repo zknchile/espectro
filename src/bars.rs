@@ -29,6 +29,8 @@ unsafe extern "C" {
         length: usize,
         kernel: *const c_char,
         apple_tribute: bool,
+        image: *const u8,
+        image_length: usize,
     ) -> *mut c_void;
     fn espectro_bars_frame(
         surface: *mut c_void,
@@ -97,6 +99,8 @@ impl MetalBars {
                 shader.len(),
                 c"bars".as_ptr(),
                 false,
+                std::ptr::null(),
+                0,
             )
         };
         Some(Self {

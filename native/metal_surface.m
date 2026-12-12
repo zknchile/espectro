@@ -1,6 +1,7 @@
 #import <AppKit/AppKit.h>
 #import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
+#import <ImageIO/ImageIO.h>
 #import <Metal/Metal.h>
 #import "brain_renderer.h"
 #import "forest_renderer.h"
@@ -72,13 +73,43 @@ static id<MTLTexture> create_apple_mask(id<MTLDevice> device) {
     return texture;
 }
 
+static id<MTLTexture> create_image_texture(id<MTLDevice> device, NSData *data) {
+    CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
+    if (!source) return nil;
+    CGImageRef image = CGImageSourceCreateImageAtIndex(source, 0, NULL);
+    CFRelease(source);
+    if (!image) return nil;
+
+    size_t width = CGImageGetWidth(image);
+    size_t height = CGImageGetHeight(image);
+    CGColorSpaceRef color = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef context = CGBitmapContextCreate(NULL, width, height, 8, width * 4, color,
+        kCGBitmapByteOrder32Big | kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(color);
+    id<MTLTexture> texture = nil;
+    if (context) {
+        CGContextDrawImage(context, CGRectMake(0, 0, width, height), image);
+        MTLTextureDescriptor *descriptor =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                               width:width height:height mipmapped:NO];
+        descriptor.storageMode = MTLStorageModeShared;
+        descriptor.usage = MTLTextureUsageShaderRead;
+        texture = [device newTextureWithDescriptor:descriptor];
+        [texture replaceRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0
+                     withBytes:CGBitmapContextGetData(context) bytesPerRow:CGBitmapContextGetBytesPerRow(context)];
+        CGContextRelease(context);
+    }
+    CGImageRelease(image);
+    return texture;
+}
+
 typedef id (^RendererFactory)(id<MTLDevice> device, id<MTLLibrary> library, NSError **error);
 typedef id<MTLTexture> (^PrepareImage)(id<MTLCommandBuffer> command, size_t width, size_t height);
 
 @interface EspectroMetalSurface : NSObject {
     id<MTLCommandQueue> _queue;
     id<MTLComputePipelineState> _pipeline;
-    id<MTLTexture> _appleMask;
+    id<MTLTexture> _inputTexture;
     id _renderer;
     CVMetalTextureCacheRef _cache;
     CVPixelBufferPoolRef _pool;
@@ -93,7 +124,8 @@ typedef id<MTLTexture> (^PrepareImage)(id<MTLCommandBuffer> command, size_t widt
     VisualParameters _latestKey;
 }
 - (instancetype)initWithSource:(NSString *)source kernelName:(NSString *)kernelName
-                   appleTribute:(bool)appleTribute rendererFactory:(RendererFactory)rendererFactory
+                   appleTribute:(bool)appleTribute imageData:(NSData *)imageData
+              rendererFactory:(RendererFactory)rendererFactory
                           error:(NSError **)error;
 - (CVPixelBufferRef)copyFrameWithWidth:(size_t)width
                                height:(size_t)height
@@ -112,7 +144,8 @@ typedef id<MTLTexture> (^PrepareImage)(id<MTLCommandBuffer> command, size_t widt
 @implementation EspectroMetalSurface
 
 - (instancetype)initWithSource:(NSString *)source kernelName:(NSString *)kernelName
-                   appleTribute:(bool)appleTribute rendererFactory:(RendererFactory)rendererFactory
+                   appleTribute:(bool)appleTribute imageData:(NSData *)imageData
+              rendererFactory:(RendererFactory)rendererFactory
                           error:(NSError **)error {
     self = [super init];
     if (!self) return nil;
@@ -130,10 +163,12 @@ typedef id<MTLTexture> (^PrepareImage)(id<MTLCommandBuffer> command, size_t widt
         _renderer = rendererFactory(device, library, error);
         if (!_renderer) return nil;
     }
-    if (appleTribute) {
-        _appleMask = create_apple_mask(device);
-        if (!_appleMask) return nil;
+    if (imageData) {
+        _inputTexture = create_image_texture(device, imageData);
+    } else if (appleTribute) {
+        _inputTexture = create_apple_mask(device);
     }
+    if ((imageData || appleTribute) && !_inputTexture) return nil;
     return self;
 }
 
@@ -190,7 +225,7 @@ typedef id<MTLTexture> (^PrepareImage)(id<MTLCommandBuffer> command, size_t widt
         );
     }
     id<MTLCommandBuffer> command = [_queue commandBuffer];
-    id<MTLTexture> input = _appleMask;
+    id<MTLTexture> input = _inputTexture;
     if (result == kCVReturnSuccess && prepareImage) {
         input = prepareImage(command, width / 2, height / 2);
         if (!input) result = kCVReturnError;
@@ -288,13 +323,16 @@ typedef id<MTLTexture> (^PrepareImage)(id<MTLCommandBuffer> command, size_t widt
 }
 @end
 
-void *espectro_metal_create(const char *source, size_t length, const char *kernel_name, bool apple_tribute) {
+void *espectro_metal_create(const char *source, size_t length, const char *kernel_name,
+                            bool apple_tribute, const uint8_t *image, size_t image_length) {
     @autoreleasepool {
         NSString *shader = [[NSString alloc] initWithBytes:source length:length encoding:NSUTF8StringEncoding];
         NSString *kernelName = [NSString stringWithUTF8String:kernel_name];
         NSError *error = nil;
         EspectroMetalSurface *surface = [[EspectroMetalSurface alloc] initWithSource:shader kernelName:kernelName
-            appleTribute:apple_tribute rendererFactory:nil error:&error];
+            appleTribute:apple_tribute
+            imageData:image_length ? [NSData dataWithBytes:image length:image_length] : nil
+            rendererFactory:nil error:&error];
         if (!surface && error) NSLog(@"Espectro Metal: %@", error);
         return (__bridge_retained void *)surface;
     }
@@ -331,7 +369,7 @@ void *espectro_brain_create(const char *source, size_t length,
         NSString *shader = [[NSString alloc] initWithBytes:source length:length encoding:NSUTF8StringEncoding];
         NSError *error = nil;
         EspectroMetalSurface *surface = [[EspectroMetalSurface alloc] initWithSource:shader
-            kernelName:@"surface_rgb" appleTribute:NO
+            kernelName:@"surface_rgb" appleTribute:NO imageData:nil
             rendererFactory:^id(id<MTLDevice> device, id<MTLLibrary> library, NSError **factoryError) {
                 return [[EspectroBrainRenderer alloc] initWithDevice:device library:library
                     neurons:neurons count:neuron_count edges:edges count:edge_count error:factoryError];
@@ -356,7 +394,7 @@ void *espectro_forest_create(const char *source, size_t length,
         NSString *shader = [[NSString alloc] initWithBytes:source length:length encoding:NSUTF8StringEncoding];
         NSError *error = nil;
         EspectroMetalSurface *surface = [[EspectroMetalSurface alloc] initWithSource:shader
-            kernelName:@"surface_rgb" appleTribute:NO
+            kernelName:@"surface_rgb" appleTribute:NO imageData:nil
             rendererFactory:^id(id<MTLDevice> device, id<MTLLibrary> library, NSError **factoryError) {
                 return [[EspectroForestRenderer alloc] initWithDevice:device library:library
                     rectangles:rectangles count:rectangle_count error:factoryError];

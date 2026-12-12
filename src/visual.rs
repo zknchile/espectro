@@ -30,7 +30,10 @@ actions!(
         ShowTribute,
         ShowLake,
         ShowBrain,
-        ShowForest
+        ShowForest,
+        ShowCalmLake,
+        ShowRainForest,
+        ShowOvercastCoast
     ]
 );
 
@@ -92,8 +95,8 @@ fn connect() -> Result<(Capture, Spectrum, RhythmDetector), String> {
     Ok((capture, spectrum, detector))
 }
 
-fn analyze(commands: mpsc::Receiver<()>, published: Arc<Mutex<Frame>>) {
-    let mut input = connect();
+fn analyze(commands: mpsc::Receiver<bool>, published: Arc<Mutex<Frame>>, enabled: bool) {
+    let mut input = enabled.then(connect);
     let mut frame = Frame::connecting();
     let mut samples = [0.0_f32; 8192];
     let mut last_signal = None;
@@ -104,7 +107,7 @@ fn analyze(commands: mpsc::Receiver<()>, published: Arc<Mutex<Frame>>) {
         let elapsed = now.duration_since(last_update).as_secs_f32();
         last_update = now;
         match &mut input {
-            Ok((capture, spectrum, detector)) => {
+            Some(Ok((capture, spectrum, detector))) => {
                 let count = capture.read(&mut samples);
                 let chunk = &samples[..count];
                 let target = if chunk.is_empty() {
@@ -139,28 +142,29 @@ fn analyze(commands: mpsc::Receiver<()>, published: Arc<Mutex<Frame>>) {
                     *peak = (*peak - 0.65 * elapsed).max(*level);
                 }
             }
-            Err(error) => frame.status = Status::Failed(Arc::from(error.as_str())),
+            Some(Err(error)) => frame.status = Status::Failed(Arc::from(error.as_str())),
+            None => (),
         }
         *published.lock().unwrap() = frame.clone();
 
-        let command = if input.is_ok() {
+        let command = if matches!(input, Some(Ok(_))) {
             match commands.recv_timeout(UPDATE_PERIOD) {
-                Ok(()) => Ok(()),
+                Ok(enabled) => Ok(enabled),
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         } else {
             commands.recv()
         };
-        if command.is_err() {
-            break;
+        let Ok(mut enabled) = command else { break };
+        while let Ok(next) = commands.try_recv() {
+            enabled = next;
         }
-        while commands.try_recv().is_ok() {}
         drop(input);
         frame = Frame::connecting();
         *published.lock().unwrap() = frame.clone();
         last_signal = None;
-        input = connect();
+        input = enabled.then(connect);
         last_update = Instant::now();
     }
 }
@@ -173,17 +177,32 @@ enum Mode {
     Lake,
     Brain,
     Forest,
+    CalmLake,
+    RainForest,
+    OvercastCoast,
+}
+
+impl Mode {
+    fn uses_music(self) -> bool {
+        !matches!(
+            self,
+            Self::CalmLake | Self::RainForest | Self::OvercastCoast
+        )
+    }
 }
 
 struct Visualizer {
     frame: Arc<Mutex<Frame>>,
-    reconnect: mpsc::Sender<()>,
+    audio_commands: mpsc::Sender<bool>,
     focus: FocusHandle,
     mode: Mode,
     bars: Rc<RefCell<Bars>>,
     tunnel: Option<Rc<RefCell<MetalScene>>>,
     tribute: Option<Rc<RefCell<MetalScene>>>,
     lake: Option<Rc<RefCell<MetalScene>>>,
+    calm_lake: Option<Rc<RefCell<MetalScene>>>,
+    rain_forest: Option<Rc<RefCell<MetalScene>>>,
+    overcast_coast: Option<Rc<RefCell<MetalScene>>>,
     brain: Option<Rc<RefCell<Brain>>>,
     brain_drag: Option<Point<Pixels>>,
     forest: Rc<RefCell<Forest>>,
@@ -191,22 +210,29 @@ struct Visualizer {
 }
 
 impl Visualizer {
-    fn start(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn start(window: &mut Window, cx: &mut Context<Self>, calm: bool) -> Self {
         let frame = Arc::new(Mutex::new(Frame::connecting()));
-        let (reconnect, commands) = mpsc::channel();
+        let (audio_commands, commands) = mpsc::channel();
         let published = Arc::clone(&frame);
-        thread::spawn(move || analyze(commands, published));
+        thread::spawn(move || analyze(commands, published, !calm));
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         Self {
             frame,
-            reconnect,
+            audio_commands,
             focus,
-            mode: Mode::Bars,
+            mode: if calm { Mode::CalmLake } else { Mode::Bars },
             bars: Rc::new(RefCell::new(Bars::default())),
             tunnel: None,
             tribute: None,
             lake: None,
+            calm_lake: if calm {
+                Self::make_scene(Scene::CalmLake)
+            } else {
+                None
+            },
+            rain_forest: None,
+            overcast_coast: None,
             brain: None,
             brain_drag: None,
             forest: Rc::new(RefCell::new(Forest::default())),
@@ -214,19 +240,33 @@ impl Visualizer {
         }
     }
 
+    fn make_scene(scene: Scene) -> Option<Rc<RefCell<MetalScene>>> {
+        MetalScene::new(scene).map(|renderer| Rc::new(RefCell::new(renderer)))
+    }
+
     fn select(&mut self, mode: Mode, cx: &mut Context<Self>) {
+        let uses_music = mode.uses_music();
+        if uses_music != self.mode.uses_music() {
+            if uses_music {
+                *self.frame.lock().unwrap() = Frame::connecting();
+            }
+            let _ = self.audio_commands.send(uses_music);
+        }
         let scene = match mode {
             Mode::Bars | Mode::Brain | Mode::Forest => None,
             Mode::Tunnel => Some((&mut self.tunnel, Scene::Tunnel)),
             Mode::AppleTribute => Some((&mut self.tribute, Scene::AppleTribute)),
             Mode::Lake => Some((&mut self.lake, Scene::Lake)),
+            Mode::CalmLake => Some((&mut self.calm_lake, Scene::CalmLake)),
+            Mode::RainForest => Some((&mut self.rain_forest, Scene::RainForest)),
+            Mode::OvercastCoast => Some((&mut self.overcast_coast, Scene::OvercastCoast)),
         };
         if let Some((renderer, scene)) = scene
             && renderer
                 .as_ref()
                 .is_none_or(|renderer| renderer.borrow().failed())
         {
-            *renderer = MetalScene::new(scene).map(|renderer| Rc::new(RefCell::new(renderer)));
+            *renderer = Self::make_scene(scene);
         }
         if mode == Mode::Forest && self.mode != Mode::Forest {
             self.forest_frame = Instant::now();
@@ -277,7 +317,11 @@ impl Visualizer {
 
 impl Render for Visualizer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let frame = self.frame.lock().unwrap().clone();
+        let frame = if self.mode.uses_music() {
+            self.frame.lock().unwrap().clone()
+        } else {
+            Frame::connecting()
+        };
         window.request_animation_frame();
         let status = frame.status.text();
         let signal_color = if matches!(frame.status, Status::Playing(_)) {
@@ -379,14 +423,21 @@ impl Render for Visualizer {
                     Mode::Tunnel => (&self.tunnel, 0x080916),
                     Mode::AppleTribute => (&self.tribute, 0x000000),
                     Mode::Lake => (&self.lake, 0x080b17),
+                    Mode::CalmLake => (&self.calm_lake, 0x52746c),
+                    Mode::RainForest => (&self.rain_forest, 0x49604c),
+                    Mode::OvercastCoast => (&self.overcast_coast, 0x889da4),
                     Mode::Bars | Mode::Brain | Mode::Forest => unreachable!(),
                 };
                 let content = content.bg(rgb(background));
                 match renderer.clone() {
                     Some(renderer) if !renderer.borrow().failed() => {
-                        let parameters = renderer
-                            .borrow_mut()
-                            .advance(frame.rhythm, frame.audio_active);
+                        let parameters = if mode.uses_music() {
+                            renderer
+                                .borrow_mut()
+                                .advance(frame.rhythm, frame.audio_active)
+                        } else {
+                            renderer.borrow_mut().advance_silent()
+                        };
                         content.child(
                             canvas(
                                 |_, _, _| (),
@@ -420,6 +471,13 @@ impl Render for Visualizer {
             .on_action(cx.listener(|this, _: &ShowLake, _, cx| this.select(Mode::Lake, cx)))
             .on_action(cx.listener(|this, _: &ShowBrain, _, cx| this.select(Mode::Brain, cx)))
             .on_action(cx.listener(|this, _: &ShowForest, _, cx| this.select(Mode::Forest, cx)))
+            .on_action(cx.listener(|this, _: &ShowCalmLake, _, cx| this.select(Mode::CalmLake, cx)))
+            .on_action(
+                cx.listener(|this, _: &ShowRainForest, _, cx| this.select(Mode::RainForest, cx)),
+            )
+            .on_action(cx.listener(|this, _: &ShowOvercastCoast, _, cx| {
+                this.select(Mode::OvercastCoast, cx)
+            }))
             .size_full()
             .flex()
             .flex_col()
@@ -486,35 +544,59 @@ impl Render for Visualizer {
                                 "Meta+6",
                                 Mode::Forest,
                                 cx,
+                            ))
+                            .child(self.mode_button(
+                                "mode-calm-lake",
+                                "Lago en calma",
+                                "Meta+7",
+                                Mode::CalmLake,
+                                cx,
+                            ))
+                            .child(self.mode_button(
+                                "mode-rain-forest",
+                                "Bosque después de la lluvia",
+                                "Meta+8",
+                                Mode::RainForest,
+                                cx,
+                            ))
+                            .child(self.mode_button(
+                                "mode-overcast-coast",
+                                "Costa en un día nublado",
+                                "Meta+9",
+                                Mode::OvercastCoast,
+                                cx,
                             )),
                     )
-                    .child(
-                        div()
-                            .min_w(px(85.0))
-                            .flex_1()
-                            .text_sm()
-                            .text_color(rgb(signal_color))
-                            .child(status),
-                    )
-                    .child(
-                        div()
-                            .id("reconnect")
-                            .role(Role::Button)
-                            .aria_label("Reconectar")
-                            .flex_shrink_0()
-                            .cursor_pointer()
-                            .rounded_md()
-                            .px_3()
-                            .py_1()
-                            .border_1()
-                            .border_color(rgb(0x35483c))
-                            .hover(|style| style.bg(rgb(0x25382b)))
-                            .text_sm()
-                            .child("Reconectar")
-                            .on_click(cx.listener(|this, _, _, _| {
-                                let _ = this.reconnect.send(());
-                            })),
-                    ),
+                    .when(self.mode.uses_music(), |toolbar| {
+                        toolbar
+                            .child(
+                                div()
+                                    .min_w(px(85.0))
+                                    .flex_1()
+                                    .text_sm()
+                                    .text_color(rgb(signal_color))
+                                    .child(status),
+                            )
+                            .child(
+                                div()
+                                    .id("reconnect")
+                                    .role(Role::Button)
+                                    .aria_label("Reconectar")
+                                    .flex_shrink_0()
+                                    .cursor_pointer()
+                                    .rounded_md()
+                                    .px_3()
+                                    .py_1()
+                                    .border_1()
+                                    .border_color(rgb(0x35483c))
+                                    .hover(|style| style.bg(rgb(0x25382b)))
+                                    .text_sm()
+                                    .child("Reconectar")
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        let _ = this.audio_commands.send(true);
+                                    })),
+                            )
+                    }),
             )
             .child(content)
             .when(self.mode == Mode::Bars, |root| {
@@ -553,11 +635,11 @@ impl Render for Visualizer {
     }
 }
 
-pub fn run() -> ExitCode {
+pub fn run(calm: bool) -> ExitCode {
     let exit_code = Rc::new(std::cell::Cell::new(ExitCode::SUCCESS));
     let app_exit_code = exit_code.clone();
     gpui_platform::application().run(move |cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(850.0), px(425.0)), cx);
+        let bounds = Bounds::centered(None, size(px(1275.0), px(637.5)), cx);
         cx.on_action(|_: &Quit, cx: &mut App| cx.quit());
         cx.bind_keys([
             KeyBinding::new("cmd-q", Quit, None),
@@ -567,6 +649,9 @@ pub fn run() -> ExitCode {
             KeyBinding::new("cmd-4", ShowLake, None),
             KeyBinding::new("cmd-5", ShowBrain, None),
             KeyBinding::new("cmd-6", ShowForest, None),
+            KeyBinding::new("cmd-7", ShowCalmLake, None),
+            KeyBinding::new("cmd-8", ShowRainForest, None),
+            KeyBinding::new("cmd-9", ShowOvercastCoast, None),
         ]);
         cx.set_menus([
             Menu::new("Espectro").items([MenuItem::action("Salir de Espectro", Quit)]),
@@ -577,6 +662,9 @@ pub fn run() -> ExitCode {
                 MenuItem::action("Lago 3D", ShowLake),
                 MenuItem::action("Cerebro 3D", ShowBrain),
                 MenuItem::action("Bosque 32 bits", ShowForest),
+                MenuItem::action("Lago en calma", ShowCalmLake),
+                MenuItem::action("Bosque después de la lluvia", ShowRainForest),
+                MenuItem::action("Costa en un día nublado", ShowOvercastCoast),
             ]),
         ]);
         cx.on_window_closed(|cx, _| {
@@ -595,7 +683,7 @@ pub fn run() -> ExitCode {
                 }),
                 ..Default::default()
             },
-            |window, cx| cx.new(|cx| Visualizer::start(window, cx)),
+            move |window, cx| cx.new(|cx| Visualizer::start(window, cx, calm)),
         ) {
             Ok(_) => cx.activate(true),
             Err(error) => {

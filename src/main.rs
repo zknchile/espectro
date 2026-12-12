@@ -63,10 +63,15 @@ fn main() -> ExitCode {
     match std::env::args().nth(1).as_deref() {
         Some("--probe") => probe(),
         #[cfg(feature = "visual")]
-        None => visual::run(),
+        Some("--calm") => visual::run(true),
+        #[cfg(feature = "visual")]
+        None => visual::run(false),
         #[cfg(not(feature = "visual"))]
         None => probe(),
         _ => {
+            #[cfg(feature = "visual")]
+            eprintln!("Uso: espectro [--probe | --calm]");
+            #[cfg(not(feature = "visual"))]
             eprintln!("Uso: espectro [--probe]");
             ExitCode::FAILURE
         }

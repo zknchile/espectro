@@ -16,6 +16,9 @@ pub enum Scene {
     Tunnel,
     AppleTribute,
     Lake,
+    CalmLake,
+    RainForest,
+    OvercastCoast,
 }
 
 impl Scene {
@@ -27,6 +30,12 @@ impl Scene {
                 c"apple_tribute",
             ),
             Self::Lake => (include_str!("../native/lake.metal"), c"lake"),
+            Self::CalmLake => (include_str!("../native/calm_lake.metal"), c"calm_lake"),
+            Self::RainForest => (include_str!("../native/rain_forest.metal"), c"rain_forest"),
+            Self::OvercastCoast => (
+                include_str!("../native/overcast_coast.metal"),
+                c"overcast_coast",
+            ),
         }
     }
 }
@@ -37,6 +46,8 @@ unsafe extern "C" {
         length: usize,
         kernel_name: *const c_char,
         apple_tribute: bool,
+        image: *const u8,
+        image_length: usize,
     ) -> *mut c_void;
     fn espectro_metal_frame(
         surface: *mut c_void,
@@ -104,12 +115,20 @@ pub struct MetalScene {
 impl MetalScene {
     pub fn new(scene: Scene) -> Option<Self> {
         let (source, kernel_name) = scene.shader();
+        let image: &[u8] = match scene {
+            Scene::CalmLake => include_bytes!("../native/assets/lake-mountains.webp"),
+            Scene::RainForest => include_bytes!("../native/assets/forest-after-rain.webp"),
+            Scene::OvercastCoast => include_bytes!("../native/assets/overcast-coast.webp"),
+            _ => &[],
+        };
         let renderer = unsafe {
             NonNull::new(espectro_metal_create(
                 source.as_ptr().cast(),
                 source.len(),
                 kernel_name.as_ptr(),
                 matches!(scene, Scene::AppleTribute),
+                image.as_ptr(),
+                image.len(),
             ))?
         };
         Some(Self {
@@ -124,9 +143,7 @@ impl MetalScene {
     }
 
     pub fn advance(&mut self, rhythm: Rhythm, audio_active: bool) -> Parameters {
-        let now = Instant::now();
-        let elapsed = (now - self.previous_frame).as_secs_f32().min(0.05);
-        self.previous_frame = now;
+        let elapsed = self.frame_elapsed();
         match self.scene {
             Scene::Tunnel => {
                 let speed = 0.30 + 1.8 * rhythm.bass + 18.0 * rhythm.pulse;
@@ -145,6 +162,7 @@ impl MetalScene {
                 );
                 self.parameters.time = (self.parameters.time + 12.0 * elapsed).rem_euclid(TAU);
             }
+            Scene::CalmLake | Scene::RainForest | Scene::OvercastCoast => unreachable!(),
             Scene::Lake => {
                 self.parameters.advance_lake(
                     &mut self.ripples,
@@ -155,6 +173,19 @@ impl MetalScene {
             }
         }
         self.parameters.set_rhythm(rhythm);
+        self.parameters
+    }
+
+    fn frame_elapsed(&mut self) -> f32 {
+        let now = Instant::now();
+        let elapsed = (now - self.previous_frame).as_secs_f32().min(0.05);
+        self.previous_frame = now;
+        elapsed
+    }
+
+    pub fn advance_silent(&mut self) -> Parameters {
+        let elapsed = self.frame_elapsed();
+        self.parameters.time = (self.parameters.time + elapsed).rem_euclid(120.0 * TAU);
         self.parameters
     }
 
