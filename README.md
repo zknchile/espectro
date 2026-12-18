@@ -55,8 +55,6 @@ Use the mode picker, the **Visualization** (`Visualización`) menu, or these sho
 | Overcast Coast (`Costa en un día nublado`) | `⌘9` | A fixed, photographic view of an overcast beach with low surf advancing and receding over pale sand. |
 | Audi Q3 Sportback | `⌘0` | The Andes, lakeside trees and guardrail scroll at different speeds. Passing pines and sky reflect across the hood, windshield, side windows and doors. Tempo and bass drive the scenery and wheels, beats send light across the asphalt, and treble brightens the LEDs. |
 
-Audio capture is suspended across all three silent modes. Calm Lake uses the [AKS Monitor background](https://monitor.azure.serviciostisal.cl/assets/images/lake-mountains.webp).
-
 When 3D Lake is still, it reuses the last completed Metal frame at the current size.
 
 The foreground animation targets 60 FPS, including in Low Power Mode. Background and thermal limits still apply. Bars, 3D Lake and Audi Q3 reduce redraws after three seconds without a signal and check for returning audio on display ticks.
