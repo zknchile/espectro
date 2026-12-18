@@ -1,4 +1,8 @@
-use super::{Impulse, Neuron, projection_scale};
+use super::{
+    Cloud,
+    anatomy::{Mesh, Vertex},
+    projection_scale,
+};
 use gpui::{Bounds, Pixels, Window, px};
 use objc2_core_foundation::CFRetained;
 use objc2_core_video::CVPixelBuffer;
@@ -6,22 +10,6 @@ use std::{
     ffi::{c_char, c_void},
     ptr::NonNull,
 };
-
-#[repr(C)]
-struct Vertex {
-    position: [f32; 3],
-    style: u32,
-}
-
-#[repr(C)]
-struct Pulse {
-    previous: u32,
-    start: u32,
-    end: u32,
-    band: u32,
-    blend: f32,
-    strength: f32,
-}
 
 #[repr(C)]
 struct Frame {
@@ -36,17 +24,17 @@ unsafe extern "C" {
     fn espectro_brain_create(
         source: *const c_char,
         length: usize,
-        neurons: *const Vertex,
-        neuron_count: usize,
-        edges: *const [u32; 2],
-        edge_count: usize,
+        vertices: *const Vertex,
+        vertex_count: usize,
+        indices: *const u32,
+        index_count: usize,
     ) -> *mut c_void;
     fn espectro_brain_frame(
         surface: *mut c_void,
         width: usize,
         height: usize,
         frame: &Frame,
-        pulses: *const Pulse,
+        pulses: *const Cloud,
         pulse_count: usize,
         failed: &mut bool,
     ) -> *mut CVPixelBuffer;
@@ -55,41 +43,35 @@ unsafe extern "C" {
 
 pub(super) struct MetalBrain {
     surface: NonNull<c_void>,
-    pulses: Vec<Pulse>,
     failed: bool,
 }
 
+// Keep the Metal clouds, canvas fallback and legend on the same RGB palette.
+pub(super) fn shader_source() -> String {
+    let [bass, mids, treble] = super::BAND_COLORS;
+    format!(
+        "#define BAND_COLORS {bass}, {mids}, {treble}\n{}\n{}",
+        include_str!("../../native/brain.metal"),
+        include_str!("../../native/surface_rgb.metal")
+    )
+}
+
 impl MetalBrain {
-    pub(super) fn new(neurons: &[Neuron], connections: &[(usize, usize)]) -> Option<Self> {
-        let vertices: Vec<_> = neurons
-            .iter()
-            .map(|neuron| Vertex {
-                position: [neuron.position.x, neuron.position.y, neuron.position.z],
-                style: neuron.band as u32 | (u32::from(neuron.surface) << 2),
-            })
-            .collect();
-        let edges: Vec<_> = connections
-            .iter()
-            .map(|&(a, b)| [a as u32, b as u32])
-            .collect();
-        let source = concat!(
-            include_str!("../../native/brain.metal"),
-            "\n",
-            include_str!("../../native/surface_rgb.metal")
-        );
+    pub(super) fn new(mesh: &Mesh) -> Option<Self> {
+        let Mesh { vertices, indices } = mesh;
+        let source = shader_source();
         let surface = unsafe {
             espectro_brain_create(
                 source.as_ptr().cast(),
                 source.len(),
                 vertices.as_ptr(),
                 vertices.len(),
-                edges.as_ptr(),
-                edges.len(),
+                indices.as_ptr(),
+                indices.len(),
             )
         };
         Some(Self {
             surface: NonNull::new(surface)?,
-            pulses: Vec::new(),
             failed: false,
         })
     }
@@ -100,14 +82,14 @@ impl MetalBrain {
         window: &mut Window,
         angles: [f32; 2],
         levels: [f32; 3],
-        impulses: &[Impulse],
+        clouds: &[Cloud],
     ) -> bool {
         if self.failed {
             return false;
         }
         // Let GPUI paint the rounded corners. Keep the projection scale and
         // center of the full canvas while presenting the surface inside them.
-        let projection_scale = f32::from(projection_scale(bounds));
+        let projection_scale = f32::from(projection_scale(bounds, angles[1]));
         let bounds = bounds.inset(px(6.0));
         let width = f32::from(bounds.size.width);
         let height = f32::from(bounds.size.height);
@@ -115,7 +97,7 @@ impl MetalBrain {
             return true;
         }
         // The chroma plane is the size of the rendered RGB image, which keeps
-        // the canvas's subpixel-thin colored lines sharp on Retina displays.
+        // the folds sharp on Retina displays.
         let scale = (4096.0 / width)
             .min(4096.0 / height)
             .min(window.scale_factor());
@@ -131,27 +113,14 @@ impl MetalBrain {
             projection_scale,
         };
 
-        self.pulses.clear();
-        self.pulses.extend(impulses.iter().map(|impulse| {
-            let progress = impulse.progress();
-            let step = progress as usize;
-            Pulse {
-                previous: impulse.route[step.saturating_sub(1)] as u32,
-                start: impulse.route[step] as u32,
-                end: impulse.route[step + 1] as u32,
-                band: impulse.band as u32,
-                blend: progress.fract(),
-                strength: impulse.strength,
-            }
-        }));
         let surface = unsafe {
             espectro_brain_frame(
                 self.surface.as_ptr(),
                 pixel_width * 2,
                 pixel_height * 2,
                 &frame,
-                self.pulses.as_ptr(),
-                self.pulses.len(),
+                clouds.as_ptr(),
+                clouds.len(),
                 &mut self.failed,
             )
         };

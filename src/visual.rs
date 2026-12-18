@@ -13,7 +13,7 @@ use gpui::{
     WindowOptions, actions, canvas, div, prelude::*, px, rgb, size,
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     process::ExitCode,
     rc::Rc,
     sync::{Arc, Mutex, mpsc},
@@ -33,16 +33,34 @@ actions!(
         ShowForest,
         ShowCalmLake,
         ShowRainForest,
-        ShowOvercastCoast
+        ShowOvercastCoast,
+        ShowAudi
     ]
 );
 
+const FRAME_PERIOD: Duration = Duration::from_nanos(16_666_667);
+const IDLE_PERIOD: Duration = Duration::from_millis(250);
 const GREEN: u32 = 0x83ff9f;
 const UPDATE_PERIOD: Duration = Duration::from_millis(16);
 const SIGNAL_THRESHOLD: f32 = 0.0001;
 const AUDIO_BUFFER_GRACE: Duration = Duration::from_millis(65);
 
-#[derive(Clone)]
+// Keep display-link jitter from causing drift. A deadline further away
+// than the new period means audio resumed, so draw on this tick.
+fn advance_deadline(next: &mut Instant, now: Instant, idle: bool) -> bool {
+    let period = if idle { IDLE_PERIOD } else { FRAME_PERIOD };
+    let wait = next.saturating_duration_since(now);
+    if wait > Duration::from_millis(1) && wait <= period {
+        return false;
+    }
+    if wait > period || now.saturating_duration_since(*next) >= FRAME_PERIOD / 4 {
+        *next = now;
+    }
+    *next += period;
+    true
+}
+
+#[derive(Clone, PartialEq)]
 enum Status {
     Connecting,
     Waiting(f64),
@@ -180,6 +198,7 @@ enum Mode {
     CalmLake,
     RainForest,
     OvercastCoast,
+    Audi,
 }
 
 impl Mode {
@@ -203,10 +222,15 @@ struct Visualizer {
     calm_lake: Option<Rc<RefCell<MetalScene>>>,
     rain_forest: Option<Rc<RefCell<MetalScene>>>,
     overcast_coast: Option<Rc<RefCell<MetalScene>>>,
+    audi: Option<Rc<RefCell<MetalScene>>>,
     brain: Option<Rc<RefCell<Brain>>>,
     brain_drag: Option<Point<Pixels>>,
     forest: Rc<RefCell<Forest>>,
     forest_frame: Instant,
+    toolbar: Option<gpui::Entity<Toolbar>>,
+    next_draw: Instant,
+    scheduled: bool,
+    quiet_since: Option<Instant>,
 }
 
 impl Visualizer {
@@ -233,10 +257,15 @@ impl Visualizer {
             },
             rain_forest: None,
             overcast_coast: None,
+            audi: None,
             brain: None,
             brain_drag: None,
             forest: Rc::new(RefCell::new(Forest::default())),
             forest_frame: Instant::now(),
+            toolbar: None,
+            next_draw: Instant::now(),
+            scheduled: false,
+            quiet_since: None,
         }
     }
 
@@ -260,6 +289,7 @@ impl Visualizer {
             Mode::CalmLake => Some((&mut self.calm_lake, Scene::CalmLake)),
             Mode::RainForest => Some((&mut self.rain_forest, Scene::RainForest)),
             Mode::OvercastCoast => Some((&mut self.overcast_coast, Scene::OvercastCoast)),
+            Mode::Audi => Some((&mut self.audi, Scene::Audi)),
         };
         if let Some((renderer, scene)) = scene
             && renderer
@@ -279,9 +309,48 @@ impl Visualizer {
         }
         self.brain_drag = None;
         self.mode = mode;
+        self.quiet_since = None;
         cx.notify();
     }
 
+    // A display-link tick need not rebuild the view. Keep a single callback
+    // pending, even when mouse events or resizes cause additional draws.
+    fn schedule(&mut self, window: &Window, cx: &Context<Self>) {
+        if self.scheduled {
+            return;
+        }
+        self.scheduled = true;
+        let owner = cx.weak_entity();
+        window.on_next_frame(move |window, cx| {
+            let _ = owner.update(cx, |this, cx| {
+                this.scheduled = false;
+                let now = Instant::now();
+                let idle = this
+                    .quiet_since
+                    .is_some_and(|t| now.duration_since(t) > Duration::from_secs(3))
+                    && !this.frame.lock().unwrap().audio_active;
+                if advance_deadline(&mut this.next_draw, now, idle) {
+                    cx.notify();
+                } else {
+                    this.schedule(window, cx);
+                }
+            });
+        });
+    }
+}
+
+// Let GPUI retain the toolbar's display list between animation frames.
+// Measure the flex layout again whenever text, wrapping or selection changes.
+struct Toolbar {
+    owner: gpui::WeakEntity<Visualizer>,
+    mode: Mode,
+    status: Status,
+    viewport: gpui::Size<Pixels>,
+    height: Rc<Cell<Option<Pixels>>>,
+    audio_commands: mpsc::Sender<bool>,
+}
+
+impl Toolbar {
     fn mode_button(
         &self,
         id: &'static str,
@@ -311,7 +380,145 @@ impl Visualizer {
             .text_color(rgb(if selected { 0xcbffdc } else { 0xbac8c0 }))
             .hover(|style| style.bg(rgb(0x263a33)))
             .child(label)
-            .on_click(cx.listener(move |this, _, _, cx| this.select(mode, cx)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let _ = this.owner.update(cx, |owner, cx| owner.select(mode, cx));
+            }))
+    }
+}
+
+impl Render for Toolbar {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let status = self.status.text();
+        let signal_color = if matches!(self.status, Status::Playing(_)) {
+            GREEN
+        } else {
+            0xb9c5be
+        };
+
+        let height = self.height.clone();
+        div()
+            .w_full()
+            .on_children_prepainted(move |children, _, _| {
+                if let Some(child) = children.first() {
+                    height.set(Some(child.size.height));
+                }
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .rounded_lg()
+                            .bg(rgb(0x151f1c))
+                            .p_1()
+                            .child(self.mode_button(
+                                "mode-bars",
+                                "Barras",
+                                "Meta+1",
+                                Mode::Bars,
+                                cx,
+                            ))
+                            .child(self.mode_button(
+                                "mode-tunnel",
+                                "Túnel",
+                                "Meta+2",
+                                Mode::Tunnel,
+                                cx,
+                            ))
+                            .child(self.mode_button(
+                                "mode-tribute",
+                                "Tributo",
+                                "Meta+3",
+                                Mode::AppleTribute,
+                                cx,
+                            ))
+                            .child(self.mode_button(
+                                "mode-lake",
+                                "Lago 3D",
+                                "Meta+4",
+                                Mode::Lake,
+                                cx,
+                            ))
+                            .child(self.mode_button(
+                                "mode-brain",
+                                "Cerebro 3D",
+                                "Meta+5",
+                                Mode::Brain,
+                                cx,
+                            ))
+                            .child(self.mode_button(
+                                "mode-forest",
+                                "Bosque 32 bits",
+                                "Meta+6",
+                                Mode::Forest,
+                                cx,
+                            ))
+                            .child(self.mode_button(
+                                "mode-calm-lake",
+                                "Lago en calma",
+                                "Meta+7",
+                                Mode::CalmLake,
+                                cx,
+                            ))
+                            .child(self.mode_button(
+                                "mode-rain-forest",
+                                "Bosque después de la lluvia",
+                                "Meta+8",
+                                Mode::RainForest,
+                                cx,
+                            ))
+                            .child(self.mode_button(
+                                "mode-overcast-coast",
+                                "Costa en un día nublado",
+                                "Meta+9",
+                                Mode::OvercastCoast,
+                                cx,
+                            ))
+                            .child(self.mode_button(
+                                "mode-audi",
+                                "Audi Q3",
+                                "Meta+0",
+                                Mode::Audi,
+                                cx,
+                            )),
+                    )
+                    .when(self.mode.uses_music(), |toolbar| {
+                        toolbar
+                            .child(
+                                div()
+                                    .min_w(px(85.0))
+                                    .flex_1()
+                                    .text_sm()
+                                    .text_color(rgb(signal_color))
+                                    .child(status),
+                            )
+                            .child(
+                                div()
+                                    .id("reconnect")
+                                    .role(Role::Button)
+                                    .aria_label("Reconectar")
+                                    .flex_shrink_0()
+                                    .cursor_pointer()
+                                    .rounded_md()
+                                    .px_3()
+                                    .py_1()
+                                    .border_1()
+                                    .border_color(rgb(0x35483c))
+                                    .hover(|style| style.bg(rgb(0x25382b)))
+                                    .text_sm()
+                                    .child("Reconectar")
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        let _ = this.audio_commands.send(true);
+                                    })),
+                            )
+                    }),
+            )
     }
 }
 
@@ -322,12 +529,34 @@ impl Render for Visualizer {
         } else {
             Frame::connecting()
         };
-        window.request_animation_frame();
-        let status = frame.status.text();
-        let signal_color = if matches!(frame.status, Status::Playing(_)) {
-            GREEN
+        if matches!(self.mode, Mode::Audi | Mode::Lake | Mode::Bars) && !frame.audio_active {
+            self.quiet_since.get_or_insert_with(Instant::now);
         } else {
-            0xb9c5be
+            self.quiet_since = None;
+        }
+        self.schedule(window, cx);
+        let viewport = window.viewport_size();
+        if self.toolbar.as_ref().is_none_or(|entity| {
+            let toolbar = entity.read(cx);
+            toolbar.mode != self.mode
+                || toolbar.status != frame.status
+                || toolbar.viewport != viewport
+        }) {
+            let owner = cx.weak_entity();
+            self.toolbar = Some(cx.new(|_| Toolbar {
+                owner,
+                mode: self.mode,
+                status: frame.status,
+                viewport,
+                height: Rc::new(Cell::new(None)),
+                audio_commands: self.audio_commands.clone(),
+            }));
+        }
+        let toolbar = self.toolbar.as_ref().unwrap().clone();
+        let height = toolbar.read(cx).height.get();
+        let toolbar = match height {
+            Some(height) => toolbar.cached(gpui::StyleRefinement::default().h(height).w_full()),
+            None => toolbar.into_element(),
         };
 
         let content = div().relative().flex_1().overflow_hidden().rounded_md();
@@ -426,6 +655,7 @@ impl Render for Visualizer {
                     Mode::CalmLake => (&self.calm_lake, 0x52746c),
                     Mode::RainForest => (&self.rain_forest, 0x49604c),
                     Mode::OvercastCoast => (&self.overcast_coast, 0x889da4),
+                    Mode::Audi => (&self.audi, 0x172331),
                     Mode::Bars | Mode::Brain | Mode::Forest => unreachable!(),
                 };
                 let content = content.bg(rgb(background));
@@ -475,6 +705,7 @@ impl Render for Visualizer {
             .on_action(
                 cx.listener(|this, _: &ShowRainForest, _, cx| this.select(Mode::RainForest, cx)),
             )
+            .on_action(cx.listener(|this, _: &ShowAudi, _, cx| this.select(Mode::Audi, cx)))
             .on_action(cx.listener(|this, _: &ShowOvercastCoast, _, cx| {
                 this.select(Mode::OvercastCoast, cx)
             }))
@@ -489,115 +720,7 @@ impl Render for Visualizer {
             .text_color(rgb(0xecf4ef))
             .p_5()
             .gap_3()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_1()
-                            .rounded_lg()
-                            .bg(rgb(0x151f1c))
-                            .p_1()
-                            .child(self.mode_button(
-                                "mode-bars",
-                                "Barras",
-                                "Meta+1",
-                                Mode::Bars,
-                                cx,
-                            ))
-                            .child(self.mode_button(
-                                "mode-tunnel",
-                                "Túnel",
-                                "Meta+2",
-                                Mode::Tunnel,
-                                cx,
-                            ))
-                            .child(self.mode_button(
-                                "mode-tribute",
-                                "Tributo",
-                                "Meta+3",
-                                Mode::AppleTribute,
-                                cx,
-                            ))
-                            .child(self.mode_button(
-                                "mode-lake",
-                                "Lago 3D",
-                                "Meta+4",
-                                Mode::Lake,
-                                cx,
-                            ))
-                            .child(self.mode_button(
-                                "mode-brain",
-                                "Cerebro 3D",
-                                "Meta+5",
-                                Mode::Brain,
-                                cx,
-                            ))
-                            .child(self.mode_button(
-                                "mode-forest",
-                                "Bosque 32 bits",
-                                "Meta+6",
-                                Mode::Forest,
-                                cx,
-                            ))
-                            .child(self.mode_button(
-                                "mode-calm-lake",
-                                "Lago en calma",
-                                "Meta+7",
-                                Mode::CalmLake,
-                                cx,
-                            ))
-                            .child(self.mode_button(
-                                "mode-rain-forest",
-                                "Bosque después de la lluvia",
-                                "Meta+8",
-                                Mode::RainForest,
-                                cx,
-                            ))
-                            .child(self.mode_button(
-                                "mode-overcast-coast",
-                                "Costa en un día nublado",
-                                "Meta+9",
-                                Mode::OvercastCoast,
-                                cx,
-                            )),
-                    )
-                    .when(self.mode.uses_music(), |toolbar| {
-                        toolbar
-                            .child(
-                                div()
-                                    .min_w(px(85.0))
-                                    .flex_1()
-                                    .text_sm()
-                                    .text_color(rgb(signal_color))
-                                    .child(status),
-                            )
-                            .child(
-                                div()
-                                    .id("reconnect")
-                                    .role(Role::Button)
-                                    .aria_label("Reconectar")
-                                    .flex_shrink_0()
-                                    .cursor_pointer()
-                                    .rounded_md()
-                                    .px_3()
-                                    .py_1()
-                                    .border_1()
-                                    .border_color(rgb(0x35483c))
-                                    .hover(|style| style.bg(rgb(0x25382b)))
-                                    .text_sm()
-                                    .child("Reconectar")
-                                    .on_click(cx.listener(|this, _, _, _| {
-                                        let _ = this.audio_commands.send(true);
-                                    })),
-                            )
-                    }),
-            )
+            .child(toolbar)
             .child(content)
             .when(self.mode == Mode::Bars, |root| {
                 root.child(
@@ -652,6 +775,7 @@ pub fn run(calm: bool) -> ExitCode {
             KeyBinding::new("cmd-7", ShowCalmLake, None),
             KeyBinding::new("cmd-8", ShowRainForest, None),
             KeyBinding::new("cmd-9", ShowOvercastCoast, None),
+            KeyBinding::new("cmd-0", ShowAudi, None),
         ]);
         cx.set_menus([
             Menu::new("Espectro").items([MenuItem::action("Salir de Espectro", Quit)]),
@@ -665,6 +789,7 @@ pub fn run(calm: bool) -> ExitCode {
                 MenuItem::action("Lago en calma", ShowCalmLake),
                 MenuItem::action("Bosque después de la lluvia", ShowRainForest),
                 MenuItem::action("Costa en un día nublado", ShowOvercastCoast),
+                MenuItem::action("Audi Q3 Sportback", ShowAudi),
             ]),
         ]);
         cx.on_window_closed(|cx, _| {
@@ -676,6 +801,7 @@ pub fn run(calm: bool) -> ExitCode {
         match cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                low_power_frame_interval: Some(FRAME_PERIOD),
                 window_min_size: Some(size(px(520.0), px(260.0))),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Espectro".into()),
@@ -694,4 +820,30 @@ pub fn run(calm: bool) -> ExitCode {
         }
     });
     exit_code.get()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_ticks_keep_sixty_frames_and_resume_from_idle() {
+        let start = Instant::now();
+        for hz in [60, 120] {
+            let mut next = start;
+            let frames = (0..hz)
+                .filter(|i| {
+                    let tick = start + Duration::from_secs_f64(*i as f64 / hz as f64);
+                    advance_deadline(&mut next, tick, false)
+                })
+                .count();
+            assert_eq!(frames, 60);
+        }
+        let mut next = start;
+        assert!(advance_deadline(&mut next, start, true));
+        let resume = start + FRAME_PERIOD;
+        assert!(!advance_deadline(&mut next, resume, true));
+        assert!(advance_deadline(&mut next, resume, false));
+        assert_eq!(next, resume + FRAME_PERIOD);
+    }
 }

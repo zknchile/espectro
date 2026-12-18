@@ -32,6 +32,9 @@ cp native/Espectro.icns "$bundle/Resources/Espectro.icns"
 if [ "${1:-}" = "--probe" ]; then
     /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier local.espectro.diagnostico" "$bundle/Info.plist"
 fi
+if [ "${1:-}" != "--probe" ]; then
+    cp native/assets/brain.md "$bundle/Resources/brain.md"
+fi
 cp "target/$profile/espectro" "$bundle/MacOS/espectro"
 codesign --force --sign - "$bundle/.."
 printf '%s\n' "$bundle/.."

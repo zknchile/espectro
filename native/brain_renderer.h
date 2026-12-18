@@ -2,13 +2,14 @@
 
 typedef struct {
     float position[3];
-    uint32_t style;
-} BrainNeuron;
+    float occlusion, normal[3];
+} BrainVertex;
 
 typedef struct {
-    uint32_t previous, start, end, band;
-    float blend, strength;
-} BrainImpulse;
+    float center[3];
+    uint32_t band;
+    float radius, intensity;
+} BrainCloud;
 
 typedef struct {
     float viewport[2], yaw[2], pitch[2], levels[3];
@@ -17,10 +18,10 @@ typedef struct {
 
 @interface EspectroBrainRenderer : NSObject
 - (instancetype)initWithDevice:(id<MTLDevice>)device library:(id<MTLLibrary>)library
-                       neurons:(const BrainNeuron *)neurons count:(size_t)neuronCount
-                         edges:(const uint32_t (*)[2])edges count:(size_t)edgeCount
+                       vertices:(const BrainVertex *)vertices count:(size_t)vertexCount
+                         indices:(const uint32_t *)indices count:(size_t)indexCount
                          error:(NSError **)error;
 - (id<MTLTexture>)encodeIn:(id<MTLCommandBuffer>)command width:(size_t)width height:(size_t)height
-                     frame:(const BrainFrame *)frame impulses:(const BrainImpulse *)impulses
+                     frame:(const BrainFrame *)frame impulses:(const BrainCloud *)impulses
                      count:(size_t)impulseCount;
 @end

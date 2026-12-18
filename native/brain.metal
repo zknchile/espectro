@@ -1,152 +1,136 @@
 #include <metal_stdlib>
 using namespace metal;
 
-struct Neuron {
+constant uint palette[] = {BAND_COLORS};
+
+float3 band_color(uint band) {
+    uint rgb = palette[band];
+    float3 tint = float3(rgb >> 16, (rgb >> 8) & 255, rgb & 255) / 255.0;
+    // Compensate for the pastel light added by the translucent layers.
+    return tint * tint;
+}
+
+struct Tissue {
     packed_float3 position;
-    uint style; // Band in the low two bits, surface flag in bit two.
+    float occlusion;
+    packed_float3 normal;
 };
 
-struct Impulse {
-    uint previous;
-    uint start;
-    uint end;
+struct Cloud {
+    packed_float3 center;
     uint band;
-    float blend;
-    float strength;
+    float radius;
+    float intensity;
 };
 
 struct Frame {
-    float2 viewport; // Logical pixels, as used by the original canvas.
+    float2 viewport;
     float2 yaw;
     float2 pitch;
     packed_float3 levels;
     float projection_scale;
 };
 
-struct Draw {
-    uint edges;
-    uint neurons;
-    uint impulses;
-};
-
-enum Shape { Axon, Cell, Halo, Trail, Core };
-
 struct Vertex {
     float4 position [[position]];
-    float4 color;
+    float3 normal;
+    float3 view;
+    float occlusion;
+    float3 activity;
 };
 
-constant float3 band_colors[] = {
-    float3(255, 155, 99) / 255.0,
-    float3(93, 226, 255) / 255.0,
-    float3(184, 146, 255) / 255.0,
-};
-
-float3 project(const device Neuron& neuron, constant Frame& frame) {
-    float3 p = neuron.position;
-    float z = p.z * frame.yaw.y - p.x * frame.yaw.x;
-    float depth = p.y * frame.pitch.x + z * frame.pitch.y;
-    float perspective = frame.projection_scale * (1.0 + 0.042 * frame.levels[0])
-        * (4.8 / (4.8 - depth));
-    return float3(perspective * float2(p.x * frame.yaw.y + p.z * frame.yaw.x,
-                                      z * frame.pitch.x - p.y * frame.pitch.y + 0.04),
-                  depth);
+float3 rotate_brain(float3 p, constant Frame& f) {
+    float z = p.z * f.yaw.y - p.x * f.yaw.x;
+    return float3(p.x * f.yaw.y + p.z * f.yaw.x,
+                  p.y * f.pitch.y - z * f.pitch.x,
+                  p.y * f.pitch.x + z * f.pitch.y);
 }
 
-uint depth_layer(float depth) {
-    return uint(clamp((depth + 1.5) * (4.0 / 3.0), 0.0, 3.0));
-}
-
-float2 line_vertex(float2 start, float2 end, float width, uint vertex_index) {
-    float2 delta = end - start;
-    float span = length(delta);
-    if (span < 0.01) return start;
-    float2 offset = float2(-delta.y, delta.x) * (width * 0.5 / span);
-    float2 corners[] = {start - offset, end - offset, end + offset, start + offset};
-    constexpr uint indices[] = {0, 1, 2, 0, 2, 3};
-    return corners[indices[vertex_index]];
-}
-
-float2 diamond_vertex(float2 center, float radius, uint vertex_index) {
-    constexpr float2 offsets[] = {
-        float2(0, -1), float2(1, 0), float2(0, 1), float2(-1, 0),
-    };
-    constexpr uint indices[] = {0, 1, 2, 0, 2, 3};
-    return center + radius * offsets[indices[vertex_index]];
+float4 project_brain(float3 view, constant Frame& frame) {
+    float scale = frame.projection_scale * (1.0 + 0.012 * frame.levels[0]);
+    float2 xy = (view.xy - float2(0, -0.04)) * (2.0 * scale / frame.viewport);
+    return float4(xy, 0.5 - 0.26 * view.z, 1.0 - view.z / 7.5);
 }
 
 vertex Vertex brain_vertex(
-    uint vertex_index [[vertex_id]], uint instance [[instance_id]],
-    const device Neuron* neurons [[buffer(0)]],
-    const device uint2* edges [[buffer(1)]],
-    const device Impulse* impulses [[buffer(2)]],
-    constant Frame& frame [[buffer(3)]],
-    constant Draw& draw [[buffer(4)]]
+    uint index [[vertex_id]],
+    const device Tissue* tissue [[buffer(0)]],
+    const device Cloud* clouds [[buffer(1)]],
+    constant Frame& frame [[buffer(2)]],
+    constant uint& count [[buffer(3)]]
 ) {
-    // Run each primitive in the same back-to-front order as the CPU canvas.
-    uint count = draw.impulses ? draw.impulses : draw.edges + draw.neurons;
-    uint group = instance / count;
-    uint index = instance % count;
-    uint band = draw.impulses ? group / 3 : group % 3;
-    uint layer = group / 3;
-    uint shape = draw.impulses ? Halo + group % 3 : (index < draw.edges ? Axon : Cell);
-    Vertex hidden = {float4(2, 2, 0, 1), float4(0)};
-    float3 color = band_colors[band];
-    float2 point;
-    float alpha;
-    float depth = float(layer);
-    float energy = frame.levels[band];
-
-    if (shape == Axon) {
-        uint2 edge = edges[index];
-        if ((neurons[edge.x].style & 3) != band) return hidden;
-        float3 p = project(neurons[edge.x], frame);
-        float3 q = project(neurons[edge.y], frame);
-        if (depth_layer((p.z + q.z) * 0.5) != layer) return hidden;
-        point = line_vertex(p.xy, q.xy, 0.32 + 0.14 * depth, vertex_index);
-        alpha = 0.07 + 0.085 * depth + 0.18 * energy;
-    } else if (shape == Cell) {
-        const device Neuron& neuron = neurons[index - draw.edges];
-        if ((neuron.style & 3) != band) return hidden;
-        float3 p = project(neuron, frame);
-        if (depth_layer(p.z) != layer) return hidden;
-        float radius = (neuron.style & 4) ? 0.54 : 0.40;
-        point = diamond_vertex(p.xy, radius + 0.17 * depth, vertex_index);
-        alpha = 0.26 + 0.14 * depth + 0.22 * energy;
-    } else {
-        const device Impulse& impulse = impulses[index];
-        if (impulse.band != band) return hidden;
-        if ((shape == Halo && vertex_index >= 12) || (shape == Core && vertex_index >= 6)) {
-            return hidden;
-        }
-        float2 p = project(neurons[impulse.start], frame).xy;
-        float2 q = project(neurons[impulse.end], frame).xy;
-        float2 head = mix(p, q, impulse.blend);
-        if (shape == Halo) {
-            point = vertex_index < 6 ? line_vertex(p, head, 3.6, vertex_index)
-                : diamond_vertex(head, 4.0 + 2.0 * impulse.strength, vertex_index - 6);
-            alpha = 0.15;
-        } else if (shape == Trail) {
-            float2 previous = project(neurons[impulse.previous], frame).xy;
-            float2 tail = mix(previous, p, impulse.blend);
-            if (vertex_index < 6) {
-                point = line_vertex(tail, p, 0.75, vertex_index);
-            } else if (vertex_index < 12) {
-                point = line_vertex(p, head, 1.15, vertex_index - 6);
-            } else {
-                point = diamond_vertex(head, 1.9 + impulse.strength, vertex_index - 12);
-            }
-            alpha = 0.84;
-        } else {
-            point = diamond_vertex(head, 0.85 + 0.95 * impulse.strength, vertex_index);
-            color = float3(242, 250, 255) / 255.0;
-            alpha = 1.0;
-        }
+    float3 p = tissue[index].position;
+    float3 view = rotate_brain(p, frame);
+    // Accumulate overlapping Gaussian fields in model space before projection.
+    float3 activity = 0;
+    for (uint i = 0; i < count; ++i) {
+        float3 d = (p - float3(clouds[i].center)) / clouds[i].radius;
+        activity[clouds[i].band] += clouds[i].intensity * exp2(-2.2 * dot(d, d));
     }
-
-    return {float4(point * float2(2, -2) / frame.viewport, 0, 1), float4(color * alpha, alpha)};
+    return {project_brain(view, frame),
+            normalize(rotate_brain(tissue[index].normal, frame)), view, tissue[index].occlusion, activity};
 }
 
 fragment float4 brain_fragment(Vertex input [[stage_in]]) {
-    return input.color;
+    float3 n = normalize(input.normal);
+    float3 eye = normalize(float3(0, 0, 7.5) - input.view);
+    float facing = abs(dot(n, eye));
+    float edge = powr(1.0 - saturate(facing), 2.2);
+    float transmission = powr(1.0 - saturate(input.occlusion), 0.7)
+                       * smoothstep(-1.95, 0.55, input.view.z);
+    float warmth = smoothstep(-0.52, 0.73, input.view.y + 0.25 * n.y);
+    float3 ice = float3(0.26, 0.62, 1.0);
+    float3 peach = float3(1.0, 0.56, 0.40);
+    float3 tint = mix(ice, peach, warmth);
+    float3 light = tint * (0.14 + 1.12 * edge) + 0.29 * edge * edge;
+    // Favor the strongest local signal so overlapping bands retain their hue.
+    float3 weights = input.activity * input.activity;
+    float3 tintSum = weights.x * band_color(0) + weights.y * band_color(1)
+                   + weights.z * band_color(2);
+    float3 cloud = tintSum / max(0.00001, weights.x + weights.y + weights.z);
+    float glow = 1.0 - exp2(-2.1 * length(input.activity));
+    float crease = smoothstep(0.28, 0.86, input.occlusion);
+    float3 color = light * (1.0 - 0.78 * glow) + cloud * (0.46 + 1.55 * crease) * glow;
+    return float4(color * transmission, 1.0);
+}
+
+// Scatter light across nearby folds and slightly beyond the silhouette.
+struct Halo {
+    float4 position [[position]];
+    float2 offset;
+    float3 emission;
+};
+
+vertex Halo halo_vertex(uint corner [[vertex_id]], uint index [[instance_id]],
+                        const device Tissue* tissue [[buffer(0)]],
+                        const device Cloud* clouds [[buffer(1)]],
+                        constant Frame& frame [[buffer(2)]],
+                        constant uint2& samples [[buffer(3)]]) {
+    constexpr float2 corners[] = {float2(-1,-1), float2(1,-1), float2(-1,1), float2(1,1)};
+    // Soft backlight around the outer contour, sampled from the rotating mesh.
+    if (index < samples.x) {
+        const device Tissue& samplePoint = tissue[index * samples.y];
+        float3 view = rotate_brain(samplePoint.position, frame);
+        float3 n = rotate_brain(samplePoint.normal, frame);
+        float rim = 1.0 - abs(dot(n, normalize(float3(0,0,7.5) - view)));
+        float weight = rim * (1.0 - samplePoint.occlusion);
+        if (weight < 0.035) return {float4(2, 2, 0, 1), float2(0), float3(0)};
+        float3 tint = mix(float3(0.12,0.54,1.0), float3(1.0,0.42,0.26),
+                          smoothstep(-0.15, 0.6, view.y));
+        float2 offset = corners[corner] * 1.75;
+        view.xy += offset * 0.34;
+        return {project_brain(view, frame), offset, tint * weight * 0.29};
+    }
+    index -= samples.x;
+    float3 view = rotate_brain(clouds[index].center, frame);
+    float2 offset = corners[corner] * 1.75;
+    float power = clouds[index].intensity * smoothstep(-1.45, 0.8, view.z);
+    view.xy += offset * clouds[index].radius;
+    return {project_brain(view, frame), offset, band_color(clouds[index].band) * power * 1.35};
+}
+
+fragment float4 halo_fragment(Halo input [[stage_in]]) {
+    float d2 = dot(input.offset, input.offset);
+    float glow = (0.27 * exp2(-3.5 * d2) + 0.12 * exp2(-1.8 * d2));
+    return float4(input.emission * glow, 1.0);
 }

@@ -1,23 +1,20 @@
 #import "brain_renderer.h"
 
-_Static_assert(sizeof(BrainNeuron) == 16, "BrainNeuron layout");
-_Static_assert(sizeof(BrainImpulse) == 24, "BrainImpulse layout");
+_Static_assert(sizeof(BrainVertex) == 28, "BrainVertex layout");
+_Static_assert(sizeof(BrainCloud) == 24, "BrainCloud layout");
 _Static_assert(sizeof(BrainFrame) == 40, "BrainFrame layout");
 
-typedef struct {
-    uint32_t edges, neurons, impulses;
-} BrainDraw;
-
 @implementation EspectroBrainRenderer {
-    id<MTLRenderPipelineState> _pipeline;
-    id<MTLBuffer> _neurons, _edges, _impulses;
+    id<MTLRenderPipelineState> _pipeline, _halo;
+    id<MTLBuffer> _vertices, _indices, _impulses;
     id<MTLTexture> _image, _multisample;
-    size_t _neuronCount, _edgeCount;
+    size_t _indexCount;
+    uint32_t _haloSamples[2]; // Count and stride in the mesh.
 }
 
 - (instancetype)initWithDevice:(id<MTLDevice>)device library:(id<MTLLibrary>)library
-                       neurons:(const BrainNeuron *)neurons count:(size_t)neuronCount
-                         edges:(const uint32_t (*)[2])edges count:(size_t)edgeCount
+                       vertices:(const BrainVertex *)vertices count:(size_t)vertexCount
+                         indices:(const uint32_t *)indices count:(size_t)indexCount
                          error:(NSError **)error {
     self = [super init];
     if (!self) return nil;
@@ -28,17 +25,24 @@ typedef struct {
     descriptor.rasterSampleCount = 4;
     MTLRenderPipelineColorAttachmentDescriptor *color = descriptor.colorAttachments[0];
     color.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    // Screen blending lets each fold transmit the light behind it, independent of draw order.
     color.blendingEnabled = YES;
-    color.sourceRGBBlendFactor = MTLBlendFactorOne;
-    color.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-    color.sourceAlphaBlendFactor = MTLBlendFactorOne;
-    color.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    color.sourceRGBBlendFactor = MTLBlendFactorOneMinusDestinationColor;
+    color.destinationRGBBlendFactor = MTLBlendFactorOne;
+    color.sourceAlphaBlendFactor = MTLBlendFactorZero;
+    color.destinationAlphaBlendFactor = MTLBlendFactorOne;
     _pipeline = [device newRenderPipelineStateWithDescriptor:descriptor error:error];
-    _neurons = [device newBufferWithBytes:neurons length:neuronCount * sizeof(*neurons) options:0];
-    _edges = [device newBufferWithBytes:edges length:edgeCount * sizeof(*edges) options:0];
-    _neuronCount = neuronCount;
-    _edgeCount = edgeCount;
-    return _pipeline && _neurons && _edges ? self : nil;
+    if (!_pipeline) return nil;
+    descriptor.vertexFunction = [library newFunctionWithName:@"halo_vertex"];
+    descriptor.fragmentFunction = [library newFunctionWithName:@"halo_fragment"];
+    _halo = [device newRenderPipelineStateWithDescriptor:descriptor error:error];
+    _vertices = [device newBufferWithBytes:vertices length:vertexCount * sizeof(*vertices) options:0];
+    _indices = [device newBufferWithBytes:indices length:indexCount * sizeof(*indices) options:0];
+    _indexCount = indexCount;
+    // Bound the number of overlapping halos at high mesh resolutions.
+    _haloSamples[0] = (uint32_t)MIN(vertexCount, 720);
+    _haloSamples[1] = (uint32_t)(vertexCount / MAX(_haloSamples[0], 1));
+    return _halo && _vertices && _indices ? self : nil;
 }
 
 - (BOOL)prepareTexturesOfWidth:(size_t)width height:(size_t)height {
@@ -57,15 +61,8 @@ typedef struct {
     return _image && _multisample;
 }
 
-static void draw_instances(id<MTLRenderCommandEncoder> encoder, BrainDraw draw,
-                           NSUInteger vertices, NSUInteger instances) {
-    [encoder setVertexBytes:&draw length:sizeof(draw) atIndex:4];
-    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0
-                vertexCount:vertices instanceCount:instances];
-}
-
 - (id<MTLTexture>)encodeIn:(id<MTLCommandBuffer>)command width:(size_t)width height:(size_t)height
-                     frame:(const BrainFrame *)frame impulses:(const BrainImpulse *)impulses
+                     frame:(const BrainFrame *)frame impulses:(const BrainCloud *)impulses
                      count:(size_t)impulseCount {
     if (![self prepareTexturesOfWidth:width height:height]) return nil;
     size_t bytes = MAX(impulseCount, 1) * sizeof(*impulses);
@@ -87,19 +84,17 @@ static void draw_instances(id<MTLRenderCommandEncoder> encoder, BrainDraw draw,
     id<MTLRenderCommandEncoder> encoder = [command renderCommandEncoderWithDescriptor:pass];
     if (!encoder) return nil;
     [encoder setRenderPipelineState:_pipeline];
-    [encoder setVertexBuffer:_neurons offset:0 atIndex:0];
-    [encoder setVertexBuffer:_edges offset:0 atIndex:1];
-    [encoder setVertexBuffer:_impulses offset:0 atIndex:2];
-    [encoder setVertexBytes:frame length:sizeof(*frame) atIndex:3];
-
-    // Four depth layers per band for the network, three glow passes per band
-    // for the impulses. Metal derives the layer and pass from the instance ID.
-    draw_instances(encoder, (BrainDraw){(uint32_t)_edgeCount, (uint32_t)_neuronCount, 0},
-                   6, 12 * (_edgeCount + _neuronCount));
-    if (impulseCount) {
-        draw_instances(encoder, (BrainDraw){0, 0, (uint32_t)impulseCount},
-                       18, 9 * impulseCount);
-    }
+    [encoder setVertexBuffer:_vertices offset:0 atIndex:0];
+    [encoder setVertexBuffer:_impulses offset:0 atIndex:1];
+    [encoder setVertexBytes:frame length:sizeof(*frame) atIndex:2];
+    uint32_t count = (uint32_t)impulseCount;
+    [encoder setVertexBytes:&count length:sizeof(count) atIndex:3];
+    [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:_indexCount
+                        indexType:MTLIndexTypeUInt32 indexBuffer:_indices indexBufferOffset:0];
+    [encoder setRenderPipelineState:_halo];
+    [encoder setVertexBytes:_haloSamples length:sizeof(_haloSamples) atIndex:3];
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4
+              instanceCount:impulseCount + _haloSamples[0]];
     [encoder endEncoding];
     return _image;
 }

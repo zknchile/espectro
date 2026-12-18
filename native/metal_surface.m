@@ -35,6 +35,7 @@ typedef struct {
     const void *bytes;
     size_t length;
     const VisualParameters *reuseKey;
+    float *gpuMilliseconds; // Synchronous output only, never captured by the GPU callback.
 } ComputeParameters;
 
 static id<MTLTexture> create_apple_mask(id<MTLDevice> device) {
@@ -110,13 +111,18 @@ typedef id<MTLTexture> (^PrepareImage)(id<MTLCommandBuffer> command, size_t widt
     id<MTLCommandQueue> _queue;
     id<MTLComputePipelineState> _pipeline;
     id<MTLTexture> _inputTexture;
+    id<MTLTexture> _background;
+    id<MTLComputePipelineState> _photoPipeline;
     id _renderer;
     CVMetalTextureCacheRef _cache;
+    NSDictionary *_allocation;
+    NSDictionary *_textureAttributes;
     CVPixelBufferPoolRef _pool;
     size_t _width;
     size_t _height;
 
     // These fields are shared with the Metal completion handler.
+    float _completedMilliseconds;
     BOOL _rendering;
     BOOL _failed;
     CVPixelBufferRef _latest;
@@ -133,7 +139,7 @@ typedef id<MTLTexture> (^PrepareImage)(id<MTLCommandBuffer> command, size_t widt
                           prepareImage:(PrepareImage)prepareImage
                                failed:(bool *)failed CF_RETURNS_RETAINED;
 - (CVPixelBufferRef)copyBrainWithWidth:(size_t)width height:(size_t)height
-                                frame:(const BrainFrame *)frame impulses:(const BrainImpulse *)impulses
+                                frame:(const BrainFrame *)frame impulses:(const BrainCloud *)impulses
                                 count:(size_t)impulseCount failed:(bool *)failed CF_RETURNS_RETAINED;
 - (CVPixelBufferRef)copyForestWithWidth:(size_t)width height:(size_t)height
                                  frame:(const ForestFrame *)frame runs:(const ForestRun *)runs
@@ -159,17 +165,57 @@ typedef id<MTLTexture> (^PrepareImage)(id<MTLCommandBuffer> command, size_t widt
     if (!_pipeline || CVMetalTextureCacheCreate(NULL, NULL, device, NULL, &_cache) != kCVReturnSuccess) {
         return nil;
     }
+    _allocation = @{(__bridge NSString *)kCVPixelBufferPoolAllocationThresholdKey: @6};
+    _textureAttributes = @{
+        (__bridge NSString *)kCVMetalTextureUsage: @(MTLTextureUsageShaderWrite)
+    };
     if (rendererFactory) {
         _renderer = rendererFactory(device, library, error);
         if (!_renderer) return nil;
     }
+    if ([kernelName isEqualToString:@"audi"]) {
+        id<MTLFunction> prepare = [library newFunctionWithName:@"preparePhoto"];
+        if (prepare) _photoPipeline = [device newComputePipelineStateWithFunction:prepare error:NULL];
+    }
     if (imageData) {
-        _inputTexture = create_image_texture(device, imageData);
+        _inputTexture = [self photoTexture:imageData];
     } else if (appleTribute) {
         _inputTexture = create_apple_mask(device);
     }
     if ((imageData || appleTribute) && !_inputTexture) return nil;
     return self;
+}
+
+- (id<MTLTexture>)photoTexture:(NSData *)data {
+    id<MTLTexture> source = create_image_texture(_queue.device, data);
+    if (!source || !_photoPipeline) return source;
+
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor
+        texture2DDescriptorWithPixelFormat:source.pixelFormat width:source.width * 2
+        height:source.height * 2 mipmapped:NO];
+    desc.storageMode = MTLStorageModePrivate;
+    desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    id<MTLTexture> result = [_queue.device newTextureWithDescriptor:desc];
+    if (!result) return source;
+
+    // Subsequent frames use this same queue, so no CPU wait is needed.
+    id<MTLCommandBuffer> command = [_queue commandBuffer];
+    id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+    if (!encoder) return source;
+    [encoder setComputePipelineState:_photoPipeline];
+    [encoder setTexture:source atIndex:0];
+    [encoder setTexture:result atIndex:1];
+    [encoder dispatchThreads:MTLSizeMake(result.width, result.height, 1)
+       threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
+    [encoder endEncoding];
+    [command commit];
+    return result;
+}
+
+- (BOOL)loadBackground:(NSData *)data {
+    _background = [self photoTexture:data];
+    _photoPipeline = nil;
+    return _background != nil;
 }
 
 - (void)dealloc {
@@ -198,10 +244,9 @@ typedef id<MTLTexture> (^PrepareImage)(id<MTLCommandBuffer> command, size_t widt
               parameters:(ComputeParameters)parameters prepareImage:(PrepareImage)prepareImage {
     if (![self preparePoolWithWidth:width height:height]) return NO;
 
-    NSDictionary *allocation = @{(__bridge NSString *)kCVPixelBufferPoolAllocationThresholdKey: @6};
     CVPixelBufferRef frame = NULL;
     CVReturn result = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(
-        NULL, _pool, (__bridge CFDictionaryRef)allocation, &frame
+        NULL, _pool, (__bridge CFDictionaryRef)_allocation, &frame
     );
     if (result == kCVReturnWouldExceedAllocationThreshold) {
         // GPUI still owns the buffers. Reuse the most recent frame this tick.
@@ -210,10 +255,7 @@ typedef id<MTLTexture> (^PrepareImage)(id<MTLCommandBuffer> command, size_t widt
     }
     if (result != kCVReturnSuccess) return NO;
 
-    NSDictionary *textureAttributes = @{
-        (__bridge NSString *)kCVMetalTextureUsage: @(MTLTextureUsageShaderWrite)
-    };
-    CFDictionaryRef usage = (__bridge CFDictionaryRef)textureAttributes;
+    CFDictionaryRef usage = (__bridge CFDictionaryRef)_textureAttributes;
     CVMetalTextureRef y = NULL;
     CVMetalTextureRef uv = NULL;
     result = CVMetalTextureCacheCreateTextureFromImage(
@@ -242,10 +284,12 @@ typedef id<MTLTexture> (^PrepareImage)(id<MTLCommandBuffer> command, size_t widt
     [encoder setTexture:CVMetalTextureGetTexture(y) atIndex:0];
     [encoder setTexture:CVMetalTextureGetTexture(uv) atIndex:1];
     if (input) [encoder setTexture:input atIndex:2];
+    if (_background) [encoder setTexture:_background atIndex:3];
     if (parameters.length) [encoder setBytes:parameters.bytes length:parameters.length atIndex:0];
     [encoder dispatchThreads:MTLSizeMake(width / 2, height / 2, 1)
        threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
     [encoder endEncoding];
+    BOOL timed = parameters.gpuMilliseconds != NULL;
     BOOL hasKey = parameters.reuseKey != NULL;
     VisualParameters key = hasKey ? *parameters.reuseKey : (VisualParameters){0};
     [command addCompletedHandler:^(id<MTLCommandBuffer> finished) {
@@ -253,6 +297,9 @@ typedef id<MTLTexture> (^PrepareImage)(id<MTLCommandBuffer> command, size_t widt
         CFRelease(uv);
         @synchronized (self) {
             if (finished.status == MTLCommandBufferStatusCompleted) {
+                if (timed) {
+                    self->_completedMilliseconds = 1000.0 * (finished.GPUEndTime - finished.GPUStartTime);
+                }
                 if (self->_latest) CVPixelBufferRelease(self->_latest);
                 self->_latest = frame;
                 self->_latestHasKey = hasKey;
@@ -284,6 +331,11 @@ typedef id<MTLTexture> (^PrepareImage)(id<MTLCommandBuffer> command, size_t widt
                           prepareImage:(PrepareImage)prepareImage
                                failed:(bool *)failed {
     @synchronized (self) {
+        // Consume each completion once. Cached stills are not fresh GPU samples.
+        if (parameters.gpuMilliseconds) {
+            *parameters.gpuMilliseconds = _rendering ? -1.0f : _completedMilliseconds;
+            _completedMilliseconds = 0;
+        }
         if (!_rendering && !_failed
             && ![self canReuseFrameWithWidth:width height:height key:parameters.reuseKey]) {
             _rendering = YES;
@@ -298,7 +350,7 @@ typedef id<MTLTexture> (^PrepareImage)(id<MTLCommandBuffer> command, size_t widt
 }
 
 - (CVPixelBufferRef)copyBrainWithWidth:(size_t)width height:(size_t)height
-                                frame:(const BrainFrame *)frame impulses:(const BrainImpulse *)impulses
+                                frame:(const BrainFrame *)frame impulses:(const BrainCloud *)impulses
                                 count:(size_t)impulseCount failed:(bool *)failed {
     EspectroBrainRenderer *brain = _renderer;
     return [self copyFrameWithWidth:width height:height parameters:(ComputeParameters){0}
@@ -338,12 +390,19 @@ void *espectro_metal_create(const char *source, size_t length, const char *kerne
     }
 }
 
+bool espectro_metal_background(void *surface, const uint8_t *bytes, size_t length) {
+    @autoreleasepool {
+        return [(__bridge EspectroMetalSurface *)surface loadBackground:[NSData dataWithBytesNoCopy:(void *)bytes
+            length:length freeWhenDone:NO]];
+    }
+}
+
 CVPixelBufferRef espectro_metal_frame(void *surface, size_t width, size_t height,
-                                      const VisualParameters *parameters, bool reuse_unchanged,
+                                      const VisualParameters *parameters, bool reuse_unchanged, float *gpuMilliseconds,
                                       bool *failed) {
     @autoreleasepool {
         return [(__bridge EspectroMetalSurface *)surface copyFrameWithWidth:width height:height
-            parameters:(ComputeParameters){parameters, sizeof(*parameters), reuse_unchanged ? parameters : NULL}
+            parameters:(ComputeParameters){parameters, sizeof(*parameters), reuse_unchanged ? parameters : NULL, gpuMilliseconds}
             prepareImage:nil failed:failed];
     }
 }
@@ -363,8 +422,8 @@ CVPixelBufferRef espectro_bars_frame(void *surface, size_t width, size_t height,
 }
 
 void *espectro_brain_create(const char *source, size_t length,
-                            const BrainNeuron *neurons, size_t neuron_count,
-                            const uint32_t (*edges)[2], size_t edge_count) {
+                            const BrainVertex *vertices, size_t vertex_count,
+                            const uint32_t *indices, size_t index_count) {
     @autoreleasepool {
         NSString *shader = [[NSString alloc] initWithBytes:source length:length encoding:NSUTF8StringEncoding];
         NSError *error = nil;
@@ -372,7 +431,7 @@ void *espectro_brain_create(const char *source, size_t length,
             kernelName:@"surface_rgb" appleTribute:NO imageData:nil
             rendererFactory:^id(id<MTLDevice> device, id<MTLLibrary> library, NSError **factoryError) {
                 return [[EspectroBrainRenderer alloc] initWithDevice:device library:library
-                    neurons:neurons count:neuron_count edges:edges count:edge_count error:factoryError];
+                    vertices:vertices count:vertex_count indices:indices count:index_count error:factoryError];
             } error:&error];
         if (!surface && error) NSLog(@"Espectro Metal (Cerebro 3D): %@", error);
         return (__bridge_retained void *)surface;
@@ -380,7 +439,7 @@ void *espectro_brain_create(const char *source, size_t length,
 }
 
 CVPixelBufferRef espectro_brain_frame(void *surface, size_t width, size_t height,
-                                      const BrainFrame *frame, const BrainImpulse *impulses,
+                                      const BrainFrame *frame, const BrainCloud *impulses,
                                       size_t impulse_count, bool *failed) {
     @autoreleasepool {
         return [(__bridge EspectroMetalSurface *)surface copyBrainWithWidth:width height:height

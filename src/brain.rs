@@ -1,23 +1,24 @@
 use crate::{rhythm::Rhythm, spectrum::BAR_COUNT};
-use gpui::{Bounds, Path, Pixels, Point, Window, point, px, rgb};
+use gpui::{Bounds, BoxShadow, Pixels, Point, Window, point, px, rgb};
 use std::{f32::consts::TAU, time::Instant};
 
+mod anatomy;
+use anatomy::Mesh;
 mod metal;
 use metal::MetalBrain;
 
 pub const BACKGROUND: u32 = 0x080b18;
-pub const BAND_COLORS: [u32; 3] = [0xff9b63, 0x5de2ff, 0xb892ff];
+pub const BAND_COLORS: [u32; 3] = [0xffb43d, 0x36ffaf, 0xff61e6];
 
-fn projection_scale(bounds: Bounds<Pixels>) -> Pixels {
-    (bounds.size.width * 0.275).min(bounds.size.height * 0.40)
+fn projection_scale(bounds: Bounds<Pixels>, pitch: f32) -> Pixels {
+    (bounds.size.width * 0.26).min(bounds.size.height * (0.39 - 0.10 * pitch.sin().abs()))
 }
 
-const GOLDEN_ANGLE: f32 = 2.399_963_1;
-const HEMISPHERE_NODES: usize = 780;
-const DEPTHS: usize = 4;
+const MAX_CLOUDS: usize = 48;
 const ROUTE_LENGTH: usize = 8;
 const ROTATION_PERIOD: f32 = 24.0;
 
+#[repr(C)]
 #[derive(Clone, Copy)]
 struct Position {
     x: f32,
@@ -26,6 +27,23 @@ struct Position {
 }
 
 impl Position {
+    fn delta(self, other: Self) -> Self {
+        Self {
+            x: self.x - other.x,
+            y: self.y - other.y,
+            z: self.z - other.z,
+        }
+    }
+
+    fn mix(self, other: Self, t: f32) -> Self {
+        let d = other.delta(self);
+        Self {
+            x: self.x + d.x * t,
+            y: self.y + d.y * t,
+            z: self.z + d.z * t,
+        }
+    }
+
     fn distance_squared(self, other: Self) -> f32 {
         (self.x - other.x).powi(2) + (self.y - other.y).powi(2) + (self.z - other.z).powi(2)
     }
@@ -34,12 +52,11 @@ impl Position {
 struct Neuron {
     position: Position,
     band: usize,
-    surface: bool,
     neighbors: Vec<usize>,
 }
 
 impl Neuron {
-    fn new(position: Position, surface: bool) -> Self {
+    fn new(position: Position) -> Self {
         let band = if position.y > 0.32 {
             2
         } else if position.y > -0.23 {
@@ -50,7 +67,6 @@ impl Neuron {
         Self {
             position,
             band,
-            surface,
             neighbors: Vec::new(),
         }
     }
@@ -66,19 +82,42 @@ struct Impulse {
 
 impl Impulse {
     fn progress(&self) -> f32 {
-        self.age * [8.0, 12.0, 16.0][self.band]
+        self.age * [5.0, 6.5, 8.0][self.band]
+    }
+
+    fn cloud(&self, neurons: &[Neuron]) -> Cloud {
+        let progress = self.progress();
+        let step = progress as usize;
+        let phase = progress / (self.length - 1) as f32;
+        let at = |i: usize| neurons[self.route[i.min(self.length - 1)]].position;
+        // A quadratic spline rounds turns without overshooting the tissue.
+        let t = progress.fract();
+        let a = at(step.saturating_sub(1)).mix(at(step), 0.5);
+        let b = at(step).mix(at(step + 1), 0.5);
+        let center = a.mix(at(step), t).mix(at(step).mix(b, t), t);
+        let attack = (phase * 7.).min(1.);
+        let release = (1. - phase * phase).max(0.);
+        Cloud {
+            center,
+            band: self.band as u32,
+            radius: [0.295, 0.25, 0.22][self.band] * (0.74 + 0.46 * self.strength + 0.52 * phase),
+            intensity: (0.55 + 1.9 * self.strength) * attack * release * release,
+        }
     }
 }
 
-struct Projection {
-    location: Point<Pixels>,
-    depth: f32,
+#[repr(C)]
+struct Cloud {
+    center: Position,
+    band: u32,
+    radius: f32,
+    intensity: f32,
 }
 
 pub struct Brain {
     metal: Option<MetalBrain>,
     neurons: Vec<Neuron>,
-    connections: Vec<(usize, usize)>,
+    clouds: Vec<Cloud>,
     origins: [Vec<usize>; 3],
     impulses: Vec<Impulse>,
     levels: [f32; 3],
@@ -91,11 +130,16 @@ pub struct Brain {
 }
 
 impl Brain {
-    pub fn new() -> Self {
+    #[cfg(test)]
+    fn new() -> Self {
+        Self::from_mesh(&Mesh::new())
+    }
+
+    fn from_mesh(mesh: &Mesh) -> Self {
         let mut brain = Self {
             metal: None,
-            neurons: neurons(),
-            connections: Vec::new(),
+            neurons: neurons(mesh),
+            clouds: Vec::with_capacity(MAX_CLOUDS),
             origins: Default::default(),
             impulses: Vec::new(),
             levels: [0.0; 3],
@@ -103,8 +147,8 @@ impl Brain {
             previous_pulse: 0.0,
             random: 8101,
             previous_frame: Instant::now(),
-            yaw: 0.92,
-            pitch: 0.23,
+            yaw: 4.48,
+            pitch: 0.11,
         };
         brain.connect_neighbors();
         for (index, neuron) in brain.neurons.iter().enumerate() {
@@ -116,8 +160,9 @@ impl Brain {
     }
 
     pub fn with_metal() -> Self {
-        let mut brain = Self::new();
-        brain.metal = MetalBrain::new(&brain.neurons, &brain.connections);
+        let mesh = Mesh::new();
+        let mut brain = Self::from_mesh(&mesh);
+        brain.metal = MetalBrain::new(&mesh);
         brain
     }
 
@@ -140,11 +185,6 @@ impl Brain {
             for &(_, b) in &nearest[..count] {
                 self.connect(a, b);
             }
-
-            // A few longer axons make the interior visible between the two surfaces.
-            if a < HEMISPHERE_NODES && a % 4 == 0 && position.x.abs() < 0.26 {
-                self.connect(a, a + HEMISPHERE_NODES);
-            }
         }
     }
 
@@ -152,7 +192,6 @@ impl Brain {
         if !self.neurons[a].neighbors.contains(&b) {
             self.neurons[a].neighbors.push(b);
             self.neurons[b].neighbors.push(a);
-            self.connections.push((a, b));
         }
     }
 
@@ -206,12 +245,17 @@ impl Brain {
             };
             if strength > 0.11 && (self.cooldown[band] <= 0.0 || (band == 0 && beat)) {
                 self.cooldown[band] = [0.27, 0.19, 0.15][band];
-                let count = 2 + (strength * 10.0).round() as usize;
+                let count = 1 + (strength * 2.0).round() as usize;
                 for _ in 0..count {
-                    self.launch(band, strength);
+                    if self.impulses.len() < MAX_CLOUDS {
+                        self.launch(band, strength);
+                    }
                 }
             }
         }
+        self.clouds.clear();
+        self.clouds
+            .extend(self.impulses.iter().map(|i| i.cloud(&self.neurons)));
     }
 
     fn launch(&mut self, band: usize, strength: f32) {
@@ -248,7 +292,7 @@ impl Brain {
                 window,
                 [self.yaw, self.pitch],
                 self.levels,
-                &self.impulses,
+                &self.clouds,
             )
         {
             return;
@@ -258,162 +302,57 @@ impl Brain {
 
     fn paint_canvas(&self, bounds: Bounds<Pixels>, window: &mut Window) {
         let center = bounds.center();
-        let scale = projection_scale(bounds);
+        let scale = projection_scale(bounds, self.pitch);
         let (sin_yaw, cos_yaw) = self.yaw.sin_cos();
         let (sin_pitch, cos_pitch) = self.pitch.sin_cos();
-        let projected: Vec<_> = self
-            .neurons
-            .iter()
-            .map(|neuron| {
-                let Position { x, y, z } = neuron.position;
-                let rotated_z = z * cos_yaw - x * sin_yaw;
-                let depth = y * sin_pitch + rotated_z * cos_pitch;
-                let perspective = scale * (1.0 + 0.042 * self.levels[0]) * (4.8 / (4.8 - depth));
-                Projection {
-                    location: center
-                        + point(
-                            perspective * (x * cos_yaw + z * sin_yaw),
-                            perspective * (rotated_z * sin_pitch - y * cos_pitch + 0.04),
-                        ),
-                    depth,
-                }
-            })
-            .collect();
-
-        let mut axons: [[Path<Pixels>; 3]; DEPTHS] = std::array::from_fn(|_| batches(center));
-        let mut cells: [[Path<Pixels>; 3]; DEPTHS] = std::array::from_fn(|_| batches(center));
-        for &(a, b) in &self.connections {
-            let (p, q) = (&projected[a], &projected[b]);
-            let layer = depth_layer((p.depth + q.depth) * 0.5);
-            let band = self.neurons[a].band;
-            line(
-                &mut axons[layer][band],
-                p.location,
-                q.location,
-                0.32 + 0.14 * layer as f32,
-            );
-        }
-        for (neuron, p) in self.neurons.iter().zip(&projected) {
-            let layer = depth_layer(p.depth);
-            let radius = if neuron.surface { 0.54 } else { 0.40 };
-            diamond(
-                &mut cells[layer][neuron.band],
-                p.location,
-                radius + 0.17 * layer as f32,
-            );
-        }
-        for (layer, (axons, cells)) in axons.into_iter().zip(cells).enumerate() {
-            for (band, (axons, cells)) in axons.into_iter().zip(cells).enumerate() {
-                let color = rgb(BAND_COLORS[band]);
-                let depth = layer as f32;
-                let energy = self.levels[band];
-                paint_batch(
-                    window,
-                    axons,
-                    color.opacity(0.07 + 0.085 * depth + 0.18 * energy),
+        // Approximate the tissue and its activity with overlapping soft shadows.
+        let glow = |window: &mut Window, p: Position, radius: f32, color: u32, opacity: f32| {
+            let z = p.z * cos_yaw - p.x * sin_yaw;
+            let depth = p.y * sin_pitch + z * cos_pitch;
+            let perspective = scale * (7.5 / (7.5 - depth));
+            let location = center
+                + point(
+                    perspective * (p.x * cos_yaw + p.z * sin_yaw),
+                    perspective * (z * sin_pitch - p.y * cos_pitch - 0.04),
                 );
-                paint_batch(
-                    window,
-                    cells,
-                    color.opacity(0.26 + 0.14 * depth + 0.22 * energy),
-                );
-            }
+            let r = perspective * radius;
+            window.paint_drop_shadows(
+                Bounds::from_corners(location - point(r, r), location + point(r, r)),
+                r.into(),
+                &[BoxShadow {
+                    color: rgb(color).opacity(opacity * (0.65 + 0.2 * depth)).into(),
+                    blur_radius: r * 0.85,
+                    offset: Default::default(),
+                    spread_radius: px(0.),
+                    inset: false,
+                }],
+            );
+        };
+        for neuron in &self.neurons {
+            glow(window, neuron.position, 0.092, 0x88baff, 0.14);
         }
-
-        let mut halos = batches(center);
-        let mut trails = batches(center);
-        let mut cores = batches(center);
-        for impulse in &self.impulses {
-            let progress = impulse.progress();
-            let step = progress as usize;
-            let blend = progress.fract();
-            let p = projected[impulse.route[step]].location;
-            let q = projected[impulse.route[step + 1]].location;
-            let head = p + (q - p) * blend;
-            let tail = if step == 0 {
-                p
-            } else {
-                let previous = projected[impulse.route[step - 1]].location;
-                previous + (p - previous) * blend
-            };
-            let band = impulse.band;
-            line(&mut halos[band], p, head, 3.6);
-            line(&mut trails[band], tail, p, 0.75);
-            line(&mut trails[band], p, head, 1.15);
-            diamond(&mut halos[band], head, 4.0 + 2.0 * impulse.strength);
-            diamond(&mut trails[band], head, 1.9 + impulse.strength);
-            diamond(&mut cores[band], head, 0.85 + 0.95 * impulse.strength);
-        }
-        for (band, ((halo, trail), core)) in halos.into_iter().zip(trails).zip(cores).enumerate() {
-            let color = rgb(BAND_COLORS[band]);
-            paint_batch(window, halo, color.opacity(0.15));
-            paint_batch(window, trail, color.opacity(0.84));
-            paint_batch(window, core, rgb(0xf2faff));
+        for cloud in &self.clouds {
+            glow(
+                window,
+                cloud.center,
+                cloud.radius * 0.75,
+                BAND_COLORS[cloud.band as usize],
+                cloud.intensity * 0.46,
+            );
         }
     }
 }
 
-fn neurons() -> Vec<Neuron> {
-    let mut neurons = Vec::new();
-    for side in [-1.0_f32, 1.0] {
-        for index in 0..HEMISPHERE_NODES {
-            let (ring, vertical, length) = sphere(index, HEMISPHERE_NODES);
-            let fold = (16.0 * length + 2.8 * (7.0 * vertical + 3.0 * ring).sin()).sin()
-                * (8.0 * vertical - 2.0 * ring).cos();
-            let surface = index % 6 != 0;
-            let shell = if surface {
-                1.0 + 0.10 * fold
-            } else {
-                0.62 + 0.20 * fold
-            };
-            // Flatten the inner surface to leave the fissure between the hemispheres.
-            let width = if ring < 0.0 { 0.43 } else { 0.63 };
-            neurons.push(Neuron::new(
-                Position {
-                    x: side * (0.50 + width * ring * shell),
-                    y: 0.20 + 0.83 * vertical * shell + 0.065 * length,
-                    z: 1.49 * length * shell + 0.09 * vertical,
-                },
-                surface,
-            ));
-        }
-    }
-
-    for side in [-1.0_f32, 1.0] {
-        for index in 0..102 {
-            let (ring, vertical, length) = sphere(index, 102);
-            let fold = 1.0 + 0.10 * (vertical * 43.0).cos();
-            neurons.push(Neuron::new(
-                Position {
-                    x: side * 0.33 + 0.35 * ring * fold,
-                    y: -0.53 + 0.29 * vertical,
-                    z: -0.90 + 0.50 * length * fold,
-                },
-                true,
-            ));
-        }
-    }
-    for index in 0..64 {
-        let (sin, cos) = (index as f32 * GOLDEN_ANGLE).sin_cos();
-        let along = index as f32 / 63.0;
-        let radius = 0.17 - 0.065 * along;
-        neurons.push(Neuron::new(
-            Position {
-                x: radius * cos,
-                y: -0.47 - along * 0.59,
-                z: -0.37 - along * 0.25 + radius * sin,
-            },
-            true,
-        ));
-    }
-    neurons
-}
-
-fn sphere(index: usize, count: usize) -> (f32, f32, f32) {
-    let vertical = 1.0 - 2.0 * (index as f32 + 0.5) / count as f32;
-    let radius = (1.0 - vertical * vertical).sqrt();
-    let (sin, cos) = (index as f32 * GOLDEN_ANGLE).sin_cos();
-    (radius * cos, vertical, radius * sin)
+fn neurons(mesh: &Mesh) -> Vec<Neuron> {
+    // Sample exposed tissue only, distributing paths over the whole surface.
+    let surface: Vec<_> = mesh
+        .vertices
+        .iter()
+        .filter(|v| v.occlusion < 0.55)
+        .collect();
+    (0..1800)
+        .map(|i| Neuron::new(surface[i * surface.len() / 1800].position))
+        .collect()
 }
 
 fn band_levels(spectrum: &[f32; BAR_COUNT]) -> [f32; 3] {
@@ -428,45 +367,6 @@ fn band_levels(spectrum: &[f32; BAR_COUNT]) -> [f32; 3] {
 fn random_index(state: &mut u32, length: usize) -> usize {
     *state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
     ((*state as u64 * length as u64) >> 32) as usize
-}
-
-fn depth_layer(depth: f32) -> usize {
-    (((depth + 1.5) * (DEPTHS as f32 / 3.0)) as usize).min(DEPTHS - 1)
-}
-
-fn batches(center: Point<Pixels>) -> [Path<Pixels>; 3] {
-    std::array::from_fn(|_| Path::new(center))
-}
-
-fn paint_batch(window: &mut Window, path: Path<Pixels>, color: gpui::Rgba) {
-    if !path.vertices.is_empty() {
-        window.paint_path(path, color);
-    }
-}
-
-fn triangle(path: &mut Path<Pixels>, a: Point<Pixels>, b: Point<Pixels>, c: Point<Pixels>) {
-    // GPUI's path shader interprets (0, 1) as a filled vertex.
-    let solid = point(0.0, 1.0);
-    path.push_triangle((a, b, c), (solid, solid, solid));
-}
-
-fn line(path: &mut Path<Pixels>, from: Point<Pixels>, to: Point<Pixels>, width: f32) {
-    let dx = f32::from(to.x - from.x);
-    let dy = f32::from(to.y - from.y);
-    let length = dx.hypot(dy);
-    if length < 0.01 {
-        return;
-    }
-    let offset = point(px(-dy), px(dx)) * (width * 0.5 / length);
-    triangle(path, from - offset, to - offset, to + offset);
-    triangle(path, from - offset, to + offset, from + offset);
-}
-
-fn diamond(path: &mut Path<Pixels>, center: Point<Pixels>, radius: f32) {
-    let x = point(px(radius), px(0.0));
-    let y = point(px(0.0), px(radius));
-    triangle(path, center - y, center + x, center + y);
-    triangle(path, center - y, center + y, center - x);
 }
 
 #[cfg(test)]
@@ -514,7 +414,7 @@ mod tests {
                 }
             }
 
-            for _ in 0..65 {
+            for _ in 0..95 {
                 brain.step([0.0; 3], Rhythm::default(), false, 0.016);
             }
             assert!(brain.impulses.is_empty());
@@ -538,5 +438,50 @@ mod tests {
             0.016,
         );
         assert!(brain.impulses.len() > count);
+    }
+
+    #[test]
+    fn clouds_expand_and_fade_without_a_jump_at_route_boundaries() {
+        let mut brain = Brain::new();
+        brain.launch(0, 0.9);
+        let impulse = &mut brain.impulses[0];
+        let start = impulse.cloud(&brain.neurons);
+        assert_eq!(start.intensity, 0.);
+        impulse.age = 0.1;
+        let active = impulse.cloud(&brain.neurons);
+        assert!(active.intensity > 0.);
+        assert!(active.radius > start.radius);
+        for step in 1..impulse.length - 1 {
+            impulse.age = (step as f32 - 0.001) / 5.;
+            let before = impulse.cloud(&brain.neurons);
+            impulse.age = (step as f32 + 0.001) / 5.;
+            let after = impulse.cloud(&brain.neurons);
+            assert!(before.center.distance_squared(after.center) < 0.0001);
+        }
+        impulse.age = (impulse.length - 1) as f32 / 5.;
+        let end = impulse.cloud(&brain.neurons);
+        assert!(end.intensity < 0.0001);
+        assert!(end.radius > active.radius);
+    }
+
+    #[test]
+    fn sustained_activity_stays_bounded_and_clears_in_silence() {
+        let mut brain = Brain::new();
+        for _ in 0..300 {
+            brain.step([1.; 3], Rhythm::default(), true, 0.016);
+            assert!(brain.clouds.len() <= MAX_CLOUDS);
+        }
+        for band in 0..3 {
+            assert!(
+                brain
+                    .clouds
+                    .iter()
+                    .any(|c| c.band == band && c.intensity > 0.)
+            );
+        }
+        for _ in 0..100 {
+            brain.step([0.; 3], Rhythm::default(), false, 0.016);
+        }
+        assert!(brain.clouds.is_empty());
     }
 }

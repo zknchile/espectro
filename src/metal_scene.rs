@@ -19,11 +19,13 @@ pub enum Scene {
     CalmLake,
     RainForest,
     OvercastCoast,
+    Audi,
 }
 
 impl Scene {
     fn shader(self) -> (&'static str, &'static CStr) {
         match self {
+            Self::Audi => (include_str!("../native/audi.metal"), c"audi"),
             Self::Tunnel => (include_str!("../native/tunnel.metal"), c"tunnel"),
             Self::AppleTribute => (
                 include_str!("../native/apple_tribute.metal"),
@@ -49,12 +51,14 @@ unsafe extern "C" {
         image: *const u8,
         image_length: usize,
     ) -> *mut c_void;
+    fn espectro_metal_background(surface: *mut c_void, bytes: *const u8, length: usize) -> bool;
     fn espectro_metal_frame(
         surface: *mut c_void,
         width: usize,
         height: usize,
         parameters: &Parameters,
         reuse_unchanged: bool,
+        gpu_ms: &mut f32,
         failed: &mut bool,
     ) -> *mut CVPixelBuffer;
     fn espectro_metal_destroy(surface: *mut c_void);
@@ -92,6 +96,32 @@ impl Parameters {
         self.pulse = rhythm.pulse;
     }
 
+    fn advance_audi(&mut self, ripples: &mut Ripples, elapsed: f32, audio: Option<Rhythm>) {
+        let rhythm = audio.unwrap_or_default();
+        let impact = if rhythm.pulse > self.pulse + 0.035 {
+            rhythm.pulse
+        } else {
+            0.0
+        };
+        self.ripples = ripples.step(impact, elapsed, 0.88, 0.0..1.4);
+        // Smooth the wheel speed independently of the faster light pulses.
+        let speed = if audio.is_some() {
+            let tempo = rhythm.beat_interval.map_or(0.0, |seconds| {
+                ((60.0 / seconds - 65.0) / 95.0).clamp(0.0, 1.0)
+            });
+            3.0 + 7.0 * tempo + 10.0 * rhythm.bass + 13.0 * rhythm.pulse
+        } else {
+            0.0
+        };
+        let response = if speed > self.displacement { 12.0 } else { 4.5 };
+        self.displacement += (speed - self.displacement) * (1.0 - (-elapsed * response).exp());
+        if self.displacement < 0.001 {
+            self.displacement = 0.0;
+        }
+        self.travel = (self.travel + elapsed * self.displacement).rem_euclid(200.0 * TAU);
+        self.set_rhythm(rhythm);
+    }
+
     fn advance_lake(&mut self, ripples: &mut Ripples, elapsed: f32, audio: Option<Rhythm>) {
         let Some(rhythm) = audio else { return };
         let attack = rhythm.pulse - self.pulse;
@@ -102,7 +132,78 @@ impl Parameters {
     }
 }
 
+// Spend spare GPU time on native display pixels. Leave part of the 16.67 ms
+// frame for window composition. Slow recovery avoids cycling between sizes.
+#[derive(Clone, Copy, Default)]
+struct RenderBudget {
+    reduction: usize,
+    pressure: u8,
+    samples: u8,
+    total_ms: f32,
+    settling: u8,
+}
+
+impl RenderBudget {
+    const WIDTHS: [usize; 10] = [4096, 3840, 3520, 3200, 2880, 2560, 2240, 1920, 1600, 1280];
+
+    fn dimensions(self, width: f32, height: f32, device_scale: f32) -> (usize, usize) {
+        let factor = Self::WIDTHS[self.reduction] as f32 / 1280.0;
+        let scale = (1280.0 * factor / width)
+            .min(800.0 * factor / height)
+            .min(device_scale);
+        // The two chroma dimensions are half the luminance dimensions.
+        let even = |v: f32| ((v * scale / 2.0).round() as usize).max(1) * 2;
+        (even(width), even(height))
+    }
+
+    fn observe(&mut self, gpu_ms: f32) {
+        if gpu_ms == 0.0 {
+            return;
+        }
+        // Pool allocation and the last frame at the previous size can skew
+        // the first few measurements after a change.
+        if self.settling > 0 {
+            self.settling -= 1;
+            return;
+        }
+        // A negative value means the previous command was still in flight.
+        let busy = gpu_ms < 0.0;
+        if busy || gpu_ms > 12.0 {
+            self.pressure += if busy { 3 } else { 2 };
+            if self.pressure >= 6 {
+                *self = Self {
+                    reduction: (self.reduction + 1).min(Self::WIDTHS.len() - 1),
+                    settling: 6,
+                    ..Self::default()
+                };
+                return;
+            }
+        } else {
+            self.pressure = self.pressure.saturating_sub(2);
+        }
+        if self.reduction == 0 {
+            return;
+        }
+
+        // Estimate the next tier's cost by pixel count over a two-second
+        // window. Isolated spikes shouldn't prevent recovery indefinitely.
+        self.samples += 1;
+        self.total_ms += if busy { 16.67 } else { gpu_ms };
+        if self.samples == 120 {
+            let ratio =
+                Self::WIDTHS[self.reduction - 1] as f32 / Self::WIDTHS[self.reduction] as f32;
+            if self.pressure == 0 && self.total_ms / 120.0 * ratio * ratio < 8.5 {
+                self.reduction -= 1;
+                self.settling = 6;
+            }
+            self.total_ms = 0.0;
+            self.samples = 0;
+        }
+    }
+}
+
 pub struct MetalScene {
+    budget: Cell<RenderBudget>,
     scene: Scene,
     renderer: NonNull<c_void>,
     failed: Cell<bool>,
@@ -116,6 +217,7 @@ impl MetalScene {
     pub fn new(scene: Scene) -> Option<Self> {
         let (source, kernel_name) = scene.shader();
         let image: &[u8] = match scene {
+            Scene::Audi => include_bytes!("../native/assets/audi-q3.png"),
             Scene::CalmLake => include_bytes!("../native/assets/lake-mountains.webp"),
             Scene::RainForest => include_bytes!("../native/assets/forest-after-rain.webp"),
             Scene::OvercastCoast => include_bytes!("../native/assets/overcast-coast.webp"),
@@ -131,9 +233,23 @@ impl MetalScene {
                 image.len(),
             ))?
         };
+        if matches!(scene, Scene::Audi) {
+            let background = include_bytes!("../native/assets/audi-andes.png");
+            unsafe {
+                if !espectro_metal_background(
+                    renderer.as_ptr(),
+                    background.as_ptr(),
+                    background.len(),
+                ) {
+                    espectro_metal_destroy(renderer.as_ptr());
+                    return None;
+                }
+            }
+        }
         Some(Self {
             scene,
             renderer,
+            budget: Cell::default(),
             failed: Cell::new(false),
             previous_frame: Instant::now(),
             parameters: Parameters::default(),
@@ -145,6 +261,14 @@ impl MetalScene {
     pub fn advance(&mut self, rhythm: Rhythm, audio_active: bool) -> Parameters {
         let elapsed = self.frame_elapsed();
         match self.scene {
+            Scene::Audi => {
+                self.parameters.advance_audi(
+                    &mut self.ripples,
+                    elapsed,
+                    audio_active.then_some(rhythm),
+                );
+                return self.parameters;
+            }
             Scene::Tunnel => {
                 let speed = 0.30 + 1.8 * rhythm.bass + 18.0 * rhythm.pulse;
                 self.parameters.travel =
@@ -199,12 +323,9 @@ impl MetalScene {
         if width < 2.0 || height < 2.0 {
             return;
         }
-        // Preserve aspect ratio and cap the number of pixels when the window grows.
-        let scale = (1280.0 / width)
-            .min(800.0 / height)
-            .min(window.scale_factor());
-        let width = ((width * scale / 2.0).round() as usize).max(1) * 2;
-        let height = ((height * scale / 2.0).round() as usize).max(1) * 2;
+        let mut budget = self.budget.get();
+        let (width, height) = budget.dimensions(width, height, window.scale_factor());
+        let mut gpu_ms = 0.0;
         let mut failed = false;
         let surface = unsafe {
             espectro_metal_frame(
@@ -212,10 +333,13 @@ impl MetalScene {
                 width,
                 height,
                 &parameters,
-                matches!(self.scene, Scene::Lake),
+                matches!(self.scene, Scene::Lake | Scene::Audi),
+                &mut gpu_ms,
                 &mut failed,
             )
         };
+        budget.observe(gpu_ms);
+        self.budget.set(budget);
         if let Some(surface) = NonNull::new(surface) {
             // The bridge returns an owned pixel buffer after Metal finishes writing it.
             window.paint_surface(bounds, unsafe { CFRetained::from_raw(surface) });
@@ -316,6 +440,116 @@ impl Ripples {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolution_tracks_gpu_time_without_upscaling_or_dropping_below_legacy_size() {
+        let mut budget = RenderBudget::default();
+        assert_eq!(budget.dimensions(800.0, 500.0, 1.0), (800, 500));
+        assert_eq!(budget.dimensions(1800.0, 1125.0, 2.0), (3600, 2250));
+        assert_eq!(budget.dimensions(2048.0, 1280.0, 2.0), (4096, 2560));
+        assert_eq!(budget.dimensions(2016.0, 1112.0, 2.0), (4032, 2224));
+        assert_eq!(budget.dimensions(600.0, 1200.0, 2.0), (1200, 2400));
+        budget.observe(13.0);
+        for _ in 0..200 {
+            budget.observe(0.0);
+        }
+        assert_eq!(budget.reduction, 0);
+        let mut budget = RenderBudget::default();
+        for _ in 0..81 {
+            budget.observe(13.0);
+        }
+        assert_eq!(budget.dimensions(1800.0, 1125.0, 2.0), (1280, 800));
+        for _ in 0..119 {
+            budget.observe(4.0);
+        }
+        assert_eq!(budget.reduction, 9);
+        budget.observe(4.0);
+        assert_eq!(budget.reduction, 8);
+        for _ in 0..1014 {
+            budget.observe(3.0);
+        }
+        assert_eq!(budget.reduction, 0);
+        budget.observe(-1.0);
+        budget.observe(-1.0);
+        assert_eq!(budget.reduction, 1);
+    }
+
+    #[test]
+    fn resizing_does_not_cascade_through_resolution_tiers() {
+        let mut budget = RenderBudget::default();
+        for _ in 0..3 {
+            budget.observe(13.0);
+        }
+        for _ in 0..6 {
+            budget.observe(-1.0);
+        }
+        assert_eq!(budget.reduction, 1);
+        for _ in 0..120 {
+            budget.observe(6.0);
+        }
+        assert_eq!(budget.reduction, 0);
+    }
+
+    #[test]
+    fn recovery_tolerates_an_isolated_spike_but_keeps_margin_for_composition() {
+        let mut budget = RenderBudget {
+            reduction: 1,
+            ..Default::default()
+        };
+        for _ in 0..120 {
+            budget.observe(8.0);
+        }
+        assert_eq!(budget.reduction, 1);
+        budget.observe(12.0);
+        for _ in 0..119 {
+            budget.observe(6.0);
+        }
+        assert_eq!(budget.reduction, 0);
+    }
+
+    #[test]
+    fn audi_travels_further_at_a_faster_tempo_with_equal_bass() {
+        let distance = |interval| {
+            let mut p = Parameters::default();
+            let mut waves = Ripples::default();
+            let audio = Rhythm {
+                bass: 0.5,
+                beat_interval: Some(interval),
+                ..Default::default()
+            };
+            for _ in 0..60 {
+                p.advance_audi(&mut waves, 1.0 / 60.0, Some(audio));
+            }
+            p.travel
+        };
+        assert!(distance(0.4) > distance(0.8));
+    }
+
+    #[test]
+    fn audi_accelerates_on_bass_and_coasts_to_rest() {
+        let mut p = Parameters::default();
+        let mut waves = Ripples::default();
+        p.advance_audi(&mut waves, 0.05, Some(Rhythm::default()));
+        let slow = p.travel;
+        let beat = Rhythm {
+            bass: 1.0,
+            pulse: 0.9,
+            treble: 0.4,
+            ..Default::default()
+        };
+        p.advance_audi(&mut waves, 0.05, Some(beat));
+        assert!(p.travel > 2.0 * slow && p.ripples[0].intensity > 0.0);
+        p.advance_audi(&mut waves, 0.05, Some(beat));
+        assert!(p.ripples[0].radius > 0.0 && p.ripples[1].intensity == 0.0);
+        for _ in 0..50 {
+            p.advance_audi(&mut waves, 0.05, None);
+        }
+        let parked = p;
+        p.advance_audi(&mut waves, 0.05, None);
+        assert_eq!(p, parked);
+        assert_eq!(p.pulse, 0.0);
+        assert_eq!(p.ripples[0].intensity, 0.0);
+    }
 
     #[test]
     fn lake_freezes_during_silence_and_resumes_existing_ripples() {
