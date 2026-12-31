@@ -1,3 +1,4 @@
+#import <Accelerate/Accelerate.h>
 #import <AppKit/AppKit.h>
 #import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
@@ -46,7 +47,7 @@ static id<MTLTexture> create_apple_mask(id<MTLDevice> device) {
     CGImageRef image = [apple CGImageForProposedRect:NULL context:nil hints:nil];
     if (!image) return nil;
 
-    const size_t side = 512;
+    const size_t side = 1024;
     uint8_t *alpha = calloc(side, side);
     if (!alpha) return nil;
     CGContextRef context = CGBitmapContextCreate(alpha, side, side, 8, side, NULL, kCGImageAlphaOnly);
@@ -54,24 +55,63 @@ static id<MTLTexture> create_apple_mask(id<MTLDevice> device) {
     if (context) {
         CGFloat width = CGImageGetWidth(image);
         CGFloat height = CGImageGetHeight(image);
-        CGFloat scale = (side - 16.0) / MAX(width, height);
+        CGFloat scale = (side - 32.0) / MAX(width, height);
         CGRect rect = CGRectMake((side - width * scale) * 0.5, (side - height * scale) * 0.5,
                                  width * scale, height * scale);
         CGContextSetInterpolationQuality(context, kCGInterpolationHigh);
         CGContextDrawImage(context, rect, image);
 
-        MTLTextureDescriptor *descriptor =
-            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
-                                                               width:side height:side mipmapped:NO];
-        descriptor.storageMode = MTLStorageModeShared;
-        descriptor.usage = MTLTextureUsageShaderRead;
-        texture = [device newTextureWithDescriptor:descriptor];
-        [texture replaceRegion:MTLRegionMake2D(0, 0, side, side)
-                   mipmapLevel:0 withBytes:alpha bytesPerRow:side];
         CGContextRelease(context);
+        // Bake the height field once. Its midpoint defines the silhouette.
+        NSMutableData *heightMap = [NSMutableData dataWithLength:side * side];
+        vImage_Buffer source = {alpha, side, side, side};
+        vImage_Buffer relief = {heightMap.mutableBytes, side, side, side};
+        if (vImageTentConvolve_Planar8(&source, &relief, NULL, 0, 0, 41, 41, 0,
+                                       kvImageBackgroundColorFill) == kvImageNoError) {
+            MTLTextureDescriptor *descriptor =
+                [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
+                                                                   width:side height:side mipmapped:NO];
+            descriptor.storageMode = MTLStorageModeShared;
+            descriptor.usage = MTLTextureUsageShaderRead;
+            texture = [device newTextureWithDescriptor:descriptor];
+            [texture replaceRegion:MTLRegionMake2D(0, 0, side, side)
+                       mipmapLevel:0 withBytes:relief.data bytesPerRow:side];
+        }
     }
     free(alpha);
     return texture;
+}
+
+// The shoreline is fixed. Render it once and filter its reflection according
+// to the local water slope, rather than rebuilding the mountains per frame.
+static id<MTLTexture> lake_panorama(id<MTLCommandQueue> queue, id<MTLLibrary> library,
+                                    NSError **error) {
+    id<MTLFunction> function = [library newFunctionWithName:@"lake_panorama"];
+    if (!function) return nil;
+    id<MTLComputePipelineState> pipeline =
+        [queue.device newComputePipelineStateWithFunction:function error:error];
+    if (!pipeline) return nil;
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor
+        texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+        width:6144 height:1536 mipmapped:YES];
+    desc.storageMode = MTLStorageModePrivate;
+    desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    id<MTLTexture> panorama = [queue.device newTextureWithDescriptor:desc];
+    if (!panorama) return nil;
+    id<MTLCommandBuffer> command = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+    if (!encoder) return nil;
+    [encoder setComputePipelineState:pipeline];
+    [encoder setTexture:panorama atIndex:0];
+    [encoder dispatchThreads:MTLSizeMake(desc.width, desc.height, 1)
+       threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    [encoder endEncoding];
+    id<MTLBlitCommandEncoder> blit = [command blitCommandEncoder];
+    if (!blit) return nil;
+    [blit generateMipmapsForTexture:panorama];
+    [blit endEncoding];
+    [command commit];
+    return panorama;
 }
 
 static id<MTLTexture> create_image_texture(id<MTLDevice> device, NSData *data) {
@@ -177,7 +217,10 @@ typedef id<MTLTexture> (^PrepareImage)(id<MTLCommandBuffer> command, size_t widt
         id<MTLFunction> prepare = [library newFunctionWithName:@"preparePhoto"];
         if (prepare) _photoPipeline = [device newComputePipelineStateWithFunction:prepare error:NULL];
     }
-    if (imageData) {
+    if ([kernelName isEqualToString:@"lake"]) {
+        _inputTexture = lake_panorama(_queue, library, error);
+        if (!_inputTexture) return nil;
+    } else if (imageData) {
         _inputTexture = [self photoTexture:imageData];
     } else if (appleTribute) {
         _inputTexture = create_apple_mask(device);
@@ -423,7 +466,8 @@ CVPixelBufferRef espectro_bars_frame(void *surface, size_t width, size_t height,
 
 void *espectro_brain_create(const char *source, size_t length,
                             const BrainVertex *vertices, size_t vertex_count,
-                            const uint32_t *indices, size_t index_count) {
+                            const uint32_t *indices, size_t index_count,
+                            const BrainConnection *links, size_t link_count) {
     @autoreleasepool {
         NSString *shader = [[NSString alloc] initWithBytes:source length:length encoding:NSUTF8StringEncoding];
         NSError *error = nil;
@@ -431,7 +475,8 @@ void *espectro_brain_create(const char *source, size_t length,
             kernelName:@"surface_rgb" appleTribute:NO imageData:nil
             rendererFactory:^id(id<MTLDevice> device, id<MTLLibrary> library, NSError **factoryError) {
                 return [[EspectroBrainRenderer alloc] initWithDevice:device library:library
-                    vertices:vertices count:vertex_count indices:indices count:index_count error:factoryError];
+                    vertices:vertices count:vertex_count indices:indices count:index_count
+                    links:links count:link_count error:factoryError];
             } error:&error];
         if (!surface && error) NSLog(@"Espectro Metal (Cerebro 3D): %@", error);
         return (__bridge_retained void *)surface;

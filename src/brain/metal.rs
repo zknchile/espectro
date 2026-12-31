@@ -1,5 +1,5 @@
 use super::{
-    Cloud,
+    Cloud, Connection,
     anatomy::{Mesh, Vertex},
     projection_scale,
 };
@@ -18,6 +18,10 @@ struct Frame {
     pitch: [f32; 2],
     levels: [f32; 3],
     projection_scale: f32,
+    phase: f32,
+    discharge: f32,
+    reveal: f32,
+    padding: f32,
 }
 
 unsafe extern "C" {
@@ -28,6 +32,8 @@ unsafe extern "C" {
         vertex_count: usize,
         indices: *const u32,
         index_count: usize,
+        links: *const Connection,
+        link_count: usize,
     ) -> *mut c_void;
     fn espectro_brain_frame(
         surface: *mut c_void,
@@ -57,7 +63,7 @@ pub(super) fn shader_source() -> String {
 }
 
 impl MetalBrain {
-    pub(super) fn new(mesh: &Mesh) -> Option<Self> {
+    pub(super) fn new(mesh: &Mesh, links: &[Connection]) -> Option<Self> {
         let Mesh { vertices, indices } = mesh;
         let source = shader_source();
         let surface = unsafe {
@@ -68,6 +74,8 @@ impl MetalBrain {
                 vertices.len(),
                 indices.as_ptr(),
                 indices.len(),
+                links.as_ptr(),
+                links.len(),
             )
         };
         Some(Self {
@@ -81,6 +89,7 @@ impl MetalBrain {
         bounds: Bounds<Pixels>,
         window: &mut Window,
         angles: [f32; 2],
+        [phase, discharge, reveal]: [f32; 3],
         levels: [f32; 3],
         clouds: &[Cloud],
     ) -> bool {
@@ -111,6 +120,10 @@ impl MetalBrain {
             pitch: [sin_pitch, cos_pitch],
             levels,
             projection_scale,
+            phase,
+            discharge,
+            reveal,
+            padding: 0.0,
         };
 
         let surface = unsafe {

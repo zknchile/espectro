@@ -96,6 +96,58 @@ impl Parameters {
         self.pulse = rhythm.pulse;
     }
 
+    fn advance_tribute(
+        &mut self,
+        membrane: &mut Membrane,
+        waves: &mut Ripples,
+        elapsed: f32,
+        rhythm: Rhythm,
+    ) {
+        let (displacement, impact) = membrane.step(rhythm, elapsed);
+        self.displacement = displacement;
+        // Tribute has no camera travel. Use that uniform for one spray flag
+        // per ripple slot, latched at launch even after the pulse decays.
+        let mut spray = self.travel as u32;
+        if impact > 0.0 {
+            let slot = 1 << waves.next;
+            spray &= !slot;
+            if impact >= 0.62 && rhythm.bass >= 0.5 {
+                spray |= slot;
+            }
+        }
+        self.ripples = waves.step(
+            impact,
+            elapsed,
+            TRIBUTE_RIPPLE_LIFETIME,
+            TRIBUTE_RIPPLE_RADII,
+        );
+        for (index, wave) in self.ripples.iter().enumerate() {
+            if wave.intensity == 0.0 {
+                spray &= !(1 << index);
+            }
+        }
+        self.travel = spray as f32;
+        self.set_rhythm(rhythm);
+    }
+
+    fn advance_tunnel(&mut self, ripples: &mut Ripples, elapsed: f32, rhythm: Rhythm) {
+        // Keep the aperture and camera slower than the flashes on the arches.
+        let impact = if rhythm.pulse > self.pulse + 0.035 {
+            rhythm.pulse
+        } else {
+            0.0
+        };
+        self.ripples = ripples.step(impact, elapsed, 0.82, 1.0..32.0);
+        self.bass += (rhythm.bass - self.bass) * (1.0 - (-5.0 * elapsed).exp());
+        self.treble = rhythm.treble;
+        self.pulse = rhythm.pulse;
+        let boost = 2.4 * self.bass + 15.0 * self.pulse;
+        self.displacement += (boost - self.displacement) * (1.0 - (-10.0 * elapsed).exp());
+        // The centerline and 30 dust planes in tunnel.metal loop every 120 units.
+        self.travel = (self.travel + elapsed * (0.30 + self.displacement)).rem_euclid(120.0);
+        self.time = (self.time + 0.45 * elapsed).rem_euclid(TAU);
+    }
+
     fn advance_audi(&mut self, ripples: &mut Ripples, elapsed: f32, audio: Option<Rhythm>) {
         let rhythm = audio.unwrap_or_default();
         let impact = if rhythm.pulse > self.pulse + 0.035 {
@@ -145,6 +197,15 @@ struct RenderBudget {
 
 impl RenderBudget {
     const WIDTHS: [usize; 10] = [4096, 3840, 3520, 3200, 2880, 2560, 2240, 1920, 1600, 1280];
+
+    // Avoid repeated pool reallocations at startup while the tunnel GPU
+    // timings settle. The usual recovery path still reaches native resolution.
+    fn tunnel_start() -> Self {
+        Self {
+            reduction: Self::WIDTHS.iter().position(|&w| w == 2560).unwrap(),
+            ..Self::default()
+        }
+    }
 
     fn dimensions(self, width: f32, height: f32, device_scale: f32) -> (usize, usize) {
         let factor = Self::WIDTHS[self.reduction] as f32 / 1280.0;
@@ -249,7 +310,11 @@ impl MetalScene {
         Some(Self {
             scene,
             renderer,
-            budget: Cell::default(),
+            budget: Cell::new(if matches!(scene, Scene::Tunnel) {
+                RenderBudget::tunnel_start()
+            } else {
+                RenderBudget::default()
+            }),
             failed: Cell::new(false),
             previous_frame: Instant::now(),
             parameters: Parameters::default(),
@@ -270,21 +335,17 @@ impl MetalScene {
                 return self.parameters;
             }
             Scene::Tunnel => {
-                let speed = 0.30 + 1.8 * rhythm.bass + 18.0 * rhythm.pulse;
-                self.parameters.travel =
-                    (self.parameters.travel + elapsed * speed).rem_euclid(120.0);
-                self.parameters.time = (self.parameters.time + 0.45 * elapsed).rem_euclid(TAU);
+                self.parameters
+                    .advance_tunnel(&mut self.ripples, elapsed, rhythm);
+                return self.parameters;
             }
             Scene::AppleTribute => {
-                let (displacement, impact) = self.membrane.step(rhythm, elapsed);
-                self.parameters.displacement = displacement;
-                self.parameters.ripples = self.ripples.step(
-                    impact,
+                self.parameters.advance_tribute(
+                    &mut self.membrane,
+                    &mut self.ripples,
                     elapsed,
-                    TRIBUTE_RIPPLE_LIFETIME,
-                    TRIBUTE_RIPPLE_RADII,
+                    rhythm,
                 );
-                self.parameters.time = (self.parameters.time + 12.0 * elapsed).rem_euclid(TAU);
             }
             Scene::CalmLake | Scene::RainForest | Scene::OvercastCoast => unreachable!(),
             Scene::Lake => {
@@ -296,7 +357,6 @@ impl MetalScene {
                 return self.parameters;
             }
         }
-        self.parameters.set_rhythm(rhythm);
         self.parameters
     }
 
@@ -440,6 +500,73 @@ impl Ripples {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tribute_spray_requires_a_strong_bass_attack_and_expires() {
+        for (pulse, bass, triggered) in [(0.48, 0.9, false), (0.9, 0.2, false), (0.9, 0.7, true)] {
+            let mut p = Parameters::default();
+            let mut m = Membrane::default();
+            let mut waves = Ripples::default();
+            let beat = Rhythm {
+                pulse,
+                bass,
+                ..Default::default()
+            };
+            p.advance_tribute(&mut m, &mut waves, 1.0 / 60.0, beat);
+            assert!(p.ripples[0].intensity > 0.0);
+            assert_eq!(p.travel > 0.0, triggered);
+            for _ in 0..12 {
+                p.advance_tribute(&mut m, &mut waves, 1.0 / 60.0, beat);
+            }
+            assert_eq!(waves.next, 1);
+            assert_eq!(p.travel > 0.0, triggered);
+            for _ in 0..60 {
+                p.advance_tribute(&mut m, &mut waves, 1.0 / 60.0, Rhythm::default());
+            }
+            assert_eq!(p.travel, 0.0);
+        }
+    }
+
+    #[test]
+    fn tunnel_starts_with_headroom_and_can_recover_native_resolution() {
+        let mut budget = RenderBudget::tunnel_start();
+        assert_eq!(budget.dimensions(1920.0, 1080.0, 2.0), (2560, 1440));
+        assert_eq!(budget.dimensions(960.0, 540.0, 2.0), (1920, 1080));
+        for _ in 0..630 {
+            budget.observe(4.0);
+        }
+        assert_eq!(budget.dimensions(1920.0, 1080.0, 2.0), (3840, 2160));
+        assert_eq!(budget.reduction, 0);
+    }
+
+    #[test]
+    fn tunnel_pulse_moves_down_the_shaft_and_fades_to_idle_drift() {
+        let mut p = Parameters::default();
+        let mut waves = Ripples::default();
+        let rhythm = Rhythm {
+            bass: 1.0,
+            pulse: 1.0,
+            treble: 0.6,
+            ..Default::default()
+        };
+        p.advance_tunnel(&mut waves, 0.02, rhythm);
+        assert!(p.bass > 0.0 && p.bass < 0.2);
+        assert_eq!(p.treble, 0.6);
+        assert!(p.travel > 0.30 * 0.02);
+        let first = p.ripples[0];
+        p.advance_tunnel(&mut waves, 0.02, rhythm);
+        assert!(p.ripples[0].radius > first.radius);
+        assert!(p.ripples[0].intensity < first.intensity);
+        assert_eq!(p.ripples[1], Ripple::default());
+        for _ in 0..120 {
+            p.advance_tunnel(&mut waves, 0.02, Rhythm::default());
+        }
+        assert_eq!(p.ripples, [Ripple::default(); RIPPLE_COUNT]);
+        assert!(p.displacement < 0.001);
+        let before = p.travel;
+        p.advance_tunnel(&mut waves, 0.02, Rhythm::default());
+        assert!((p.travel - before - 0.006).abs() < 0.0001);
+    }
 
     #[test]
     fn resolution_tracks_gpu_time_without_upscaling_or_dropping_below_legacy_size() {

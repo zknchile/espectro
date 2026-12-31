@@ -114,6 +114,126 @@ struct Cloud {
     intensity: f32,
 }
 
+// A sparse inner layer derived from the same mesh samples as the activity clouds.
+// Kinds are local fiber, cross-hemisphere fiber, luminous endpoint and branch.
+#[repr(C)]
+struct Connection {
+    start: Position,
+    end: Position,
+    band: u32,
+    kind: u32,
+    parent: u32,
+}
+
+fn connections(neurons: &[Neuron]) -> Vec<Connection> {
+    let mut nodes: Vec<Position> = Vec::new();
+    let mut links = Vec::new();
+    for neuron in neurons {
+        let p = neuron.position;
+        if p.x.abs() < 0.21 || p.y < -0.68 {
+            continue;
+        }
+        let inner = Position {
+            x: p.x * 0.82,
+            y: p.y * 0.79,
+            z: p.z * 0.81,
+        };
+        if nodes
+            .iter()
+            .all(|&q| q.distance_squared(inner) > 0.23 * 0.23)
+        {
+            nodes.push(inner);
+            links.push(Connection {
+                start: inner,
+                end: inner,
+                band: neuron.band as u32,
+                kind: 2,
+                parent: 0,
+            });
+        }
+    }
+    for (i, &start) in nodes.iter().enumerate() {
+        let mut near: Vec<_> = nodes
+            .iter()
+            .enumerate()
+            .filter(|&(j, p)| i != j && p.x * start.x > 0.0)
+            .collect();
+        near.sort_unstable_by(|a, b| {
+            start
+                .distance_squared(*a.1)
+                .total_cmp(&start.distance_squared(*b.1))
+        });
+        for (j, &end) in near.into_iter().take(4) {
+            if i < j && start.distance_squared(end) < 0.52 * 0.52 {
+                links.push(Connection {
+                    start,
+                    end,
+                    band: links[i].band,
+                    kind: 0,
+                    parent: 0,
+                });
+            }
+        }
+    }
+    // Two rows of paired sites from back to front, independent of mesh order.
+    for i in 0..12 {
+        let nearest = |x: f32| {
+            let target = Position {
+                x,
+                y: if i % 2 == 0 { -0.15 } else { 0.39 },
+                z: (i / 2) as f32 * 0.31 - 0.78,
+            };
+            nodes.iter().filter(|p| p.x * x > 0.21).min_by(|a, b| {
+                target
+                    .distance_squared(**a)
+                    .total_cmp(&target.distance_squared(**b))
+            })
+        };
+        if let (Some(&start), Some(&end)) = (nearest(-0.69), nearest(0.69)) {
+            links.push(Connection {
+                start,
+                end,
+                band: i % 3,
+                kind: 1,
+                parent: 0,
+            });
+        }
+    }
+    // The direction of each bridge matches the alternating travel in network_vertex.
+    // Record the source index so all three children inherit its arrival time.
+    for parent in 0..links.len() {
+        let bridge = &links[parent];
+        if bridge.kind != 1 {
+            continue;
+        }
+        let start = if parent % 2 == 1 {
+            bridge.end
+        } else {
+            bridge.start
+        };
+        let band = bridge.band;
+        let mut nearby: Vec<_> = nodes
+            .iter()
+            .copied()
+            .filter(|p| p.x * start.x > 0.0 && p.distance_squared(start) > 0.0)
+            .collect();
+        nearby.sort_unstable_by(|a, b| {
+            a.distance_squared(start)
+                .total_cmp(&b.distance_squared(start))
+        });
+        for end in nearby.into_iter().take(3) {
+            links.push(Connection {
+                start,
+                end,
+                band,
+                kind: 3,
+                parent: parent as u32,
+            });
+        }
+    }
+    links
+}
+
 pub struct Brain {
     metal: Option<MetalBrain>,
     neurons: Vec<Neuron>,
@@ -125,6 +245,9 @@ pub struct Brain {
     previous_pulse: f32,
     random: u32,
     previous_frame: Instant,
+    discharge: f32,
+    reveal: f32,
+    phase: f32,
     yaw: f32,
     pitch: f32,
 }
@@ -147,6 +270,9 @@ impl Brain {
             previous_pulse: 0.0,
             random: 8101,
             previous_frame: Instant::now(),
+            discharge: 0.0,
+            reveal: 0.0,
+            phase: 0.0,
             yaw: 4.48,
             pitch: 0.11,
         };
@@ -162,7 +288,7 @@ impl Brain {
     pub fn with_metal() -> Self {
         let mesh = Mesh::new();
         let mut brain = Self::from_mesh(&mesh);
-        brain.metal = MetalBrain::new(&mesh);
+        brain.metal = MetalBrain::new(&mesh, &connections(&brain.neurons));
         brain
     }
 
@@ -210,6 +336,7 @@ impl Brain {
         let now = Instant::now();
         let elapsed = (now - self.previous_frame).as_secs_f32().min(0.05);
         self.previous_frame = now;
+        self.phase = (self.phase + elapsed * TAU / ROTATION_PERIOD).rem_euclid(TAU);
         if !dragging {
             self.yaw = (self.yaw + elapsed * TAU / ROTATION_PERIOD).rem_euclid(TAU);
         }
@@ -233,6 +360,12 @@ impl Brain {
         let pulse = if active { rhythm.pulse } else { 0.0 };
         let beat = pulse > self.previous_pulse + 0.07;
         self.previous_pulse = pulse;
+        // Only strong onsets launch a wave. Sustained bass still drives the clouds.
+        self.discharge = if beat && pulse >= 0.76 {
+            1.0
+        } else {
+            (self.discharge - elapsed / 0.34).max(0.0)
+        };
         for (band, energy) in target.into_iter().enumerate() {
             let difference = energy - self.levels[band];
             let time_constant = if difference > 0.0 { 0.035 } else { 0.22 };
@@ -253,6 +386,14 @@ impl Brain {
                 }
             }
         }
+        // The surface responds to sustained energy more slowly than individual pulses.
+        let energy = if active {
+            (self.levels.iter().sum::<f32>() / 1.55).clamp(0., 1.)
+        } else {
+            0.
+        };
+        let response = if energy > self.reveal { 0.48 } else { 0.80 };
+        self.reveal += (energy - self.reveal) * (1.0 - (-elapsed / response).exp());
         self.clouds.clear();
         self.clouds
             .extend(self.impulses.iter().map(|i| i.cloud(&self.neurons)));
@@ -291,6 +432,7 @@ impl Brain {
                 bounds,
                 window,
                 [self.yaw, self.pitch],
+                [self.phase, self.discharge, self.reveal],
                 self.levels,
                 &self.clouds,
             )
@@ -382,6 +524,7 @@ mod tests {
         let initial_yaw = brain.yaw;
         brain.previous_frame = Instant::now() - frame;
         brain.advance(&silence, Rhythm::default(), false, false);
+        let phase = brain.phase;
         let yaw = brain.yaw;
         assert!(yaw > initial_yaw);
         assert!(brain.impulses.is_empty());
@@ -389,6 +532,7 @@ mod tests {
         brain.previous_frame = Instant::now() - frame;
         brain.advance(&silence, Rhythm::default(), false, true);
         assert_eq!(brain.yaw, yaw);
+        assert!(brain.phase > phase);
         brain.rotate(point(px(20.0), px(0.0)));
         assert!(brain.yaw > yaw);
 
@@ -420,6 +564,85 @@ mod tests {
             assert!(brain.impulses.is_empty());
             assert!(brain.levels[band] < 0.01);
         }
+    }
+
+    #[test]
+    fn internal_links_join_existing_nodes_and_cross_both_hemispheres() {
+        let brain = Brain::new();
+        let links = connections(&brain.neurons);
+        assert_eq!(std::mem::size_of::<Connection>(), 36);
+        let nodes = links.iter().take_while(|l| l.kind == 2).collect::<Vec<_>>();
+        let mut bands = [0; 3];
+        for link in &links[nodes.len()..] {
+            for point in [link.start, link.end] {
+                assert!(nodes.iter().any(|n| n.start.distance_squared(point) == 0.0));
+            }
+            assert_eq!(link.start.x * link.end.x < 0.0, link.kind == 1);
+            if link.kind == 1 {
+                bands[link.band as usize] += 1;
+            }
+        }
+        assert_eq!(bands, [4; 3]);
+    }
+
+    #[test]
+    fn branches_fan_out_from_the_receiving_synapse() {
+        let links = connections(&Brain::new().neurons);
+        for (i, bridge) in links.iter().enumerate().filter(|(_, l)| l.kind == 1) {
+            let target = if i % 2 == 1 { bridge.end } else { bridge.start };
+            let children: Vec<_> = links
+                .iter()
+                .filter(|l| l.kind == 3 && l.parent as usize == i)
+                .collect();
+            assert_eq!(children.len(), 3);
+            for child in children {
+                assert_eq!(child.band, bridge.band);
+                assert_eq!(child.start.distance_squared(target), 0.);
+                assert!(child.end.distance_squared(target) > 0.);
+            }
+        }
+    }
+
+    #[test]
+    fn sustained_energy_reveals_the_network_and_silence_restores_the_surface() {
+        let mut brain = Brain::new();
+        for _ in 0..120 {
+            let previous = brain.reveal;
+            brain.step([1.; 3], Rhythm::default(), true, 1. / 60.);
+            assert!((previous..=previous + 0.035).contains(&brain.reveal));
+        }
+        assert!(brain.reveal > 0.95);
+        for _ in 0..240 {
+            let previous = brain.reveal;
+            brain.step([0.; 3], Rhythm::default(), false, 1. / 60.);
+            assert!((0.0..=previous).contains(&brain.reveal));
+        }
+        assert!(brain.reveal < 0.01);
+    }
+
+    #[test]
+    fn discharge_requires_a_strong_onset_and_expires_even_with_sustained_bass() {
+        let mut brain = Brain::new();
+        let mut step = |pulse, active| {
+            brain.step(
+                [1., 0., 0.],
+                Rhythm {
+                    pulse,
+                    ..Rhythm::default()
+                },
+                active,
+                1. / 60.,
+            );
+            brain.discharge
+        };
+        assert_eq!(step(0.68, true), 0.);
+        assert_eq!(step(0.98, true), 1.);
+        for _ in 0..21 {
+            step(0.98, true);
+        }
+        assert_eq!(step(0.98, true), 0.);
+        assert_eq!(step(1., false), 0.);
+        assert_eq!(step(0.89, true), 1.);
     }
 
     #[test]
